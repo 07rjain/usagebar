@@ -1,0 +1,549 @@
+import AppKit
+import SwiftUI
+import UsageBarCore
+
+struct UsagePanelView: View {
+  @ObservedObject var store: FeedStore
+  @State private var showingPairSheet = false
+  @State private var pairHost: HostKind = .local
+
+  var body: some View {
+    let state = store.aggregated
+    VStack(spacing: 0) {
+      headerBar
+      Divider()
+
+      if showingPairSheet {
+        PairHostView(store: store, selectedHost: $pairHost) {
+          showingPairSheet = false
+        }
+      } else {
+        contentScroll(state: state)
+      }
+
+      Divider()
+      footerBar
+    }
+    .frame(width: 360)
+    .frame(minHeight: 240, idealHeight: idealHeight(for: state), maxHeight: 580)
+  }
+
+  private func idealHeight(for state: AggregatedUsageState) -> CGFloat {
+    if showingPairSheet { return 370 }
+    if state.accounts.isEmpty && state.notices.isEmpty { return 270 }
+    let accountHeight = state.accounts.reduce(CGFloat(0)) { acc, item in
+      acc + 52 + CGFloat(item.limits.count) * 44
+    }
+    let noticeHeight = CGFloat(state.notices.count) * 58
+    return min(580, max(280, 115 + accountHeight + noticeHeight))
+  }
+
+  // MARK: - Header
+
+  private var headerBar: some View {
+    HStack(alignment: .center, spacing: 8) {
+      VStack(alignment: .leading, spacing: 5) {
+        Text("UsageBar")
+          .font(.system(size: 16, weight: .semibold))
+        HStack(spacing: 10) {
+          hostBadge(store.localSnapshot)
+          if store.hasRemote {
+            hostBadge(store.remoteSnapshot)
+          }
+        }
+      }
+
+      Spacer()
+
+      Button {
+        store.refreshAll()
+      } label: {
+        Image(systemName: "arrow.clockwise")
+          .rotationEffect(.degrees(store.isRefreshing ? 360 : 0))
+          .animation(
+            store.isRefreshing
+              ? .linear(duration: 0.9).repeatForever(autoreverses: false)
+              : .default,
+            value: store.isRefreshing
+          )
+      }
+      .buttonStyle(.borderless)
+      .disabled(store.isRefreshing)
+      .keyboardShortcut("r", modifiers: .command)
+      .help("Refresh limits (⌘R)")
+      .accessibilityLabel("Refresh limits")
+
+      Menu {
+        Toggle("Show full emails", isOn: $store.showFullEmails)
+        Toggle(
+          "Launch at login",
+          isOn: Binding(
+            get: { store.launchAtLogin },
+            set: { store.setLaunchAtLogin($0) }
+          )
+        )
+        Divider()
+        Button("Pair Local Mac…") {
+          pairHost = .local
+          showingPairSheet = true
+        }
+        Button("Pair Remote Host…") {
+          pairHost = .remote
+          showingPairSheet = true
+        }
+        Divider()
+        Button("Quit UsageBar") {
+          NSApp.terminate(nil)
+        }
+      } label: {
+        Image(systemName: "ellipsis.circle")
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .help("Options")
+    }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 12)
+  }
+
+  private func hostBadge(_ snap: FeedSnapshot) -> some View {
+    let dotColor: Color
+    switch snap.state {
+    case .live:
+      dotColor = snap.lastRefreshError == nil ? .green : .orange
+    case .connecting:
+      dotColor = .yellow
+    case .offline:
+      dotColor = .orange
+    case .idMismatch, .pairRequired:
+      dotColor = .red
+    }
+
+    let suffix: String
+    if snap.state.isLive {
+      suffix = snap.lastRefreshError != nil ? " · Refresh error" : ""
+    } else {
+      suffix = " · \(snap.state.shortLabel)"
+    }
+
+    let tooltip = [snap.state.detail, snap.lastRefreshError].compactMap { $0 }.joined(separator: "\n")
+
+    return HStack(spacing: 5) {
+      Circle().fill(dotColor).frame(width: 7, height: 7)
+      Text(snap.label + suffix)
+        .lineLimit(1)
+    }
+    .font(.caption)
+    .foregroundStyle(.secondary)
+    .help(tooltip.isEmpty ? "\(snap.label): \(snap.state.shortLabel)" : tooltip)
+  }
+
+  // MARK: - Main Content
+
+  private func contentScroll(state: AggregatedUsageState) -> some View {
+    ScrollView {
+      VStack(spacing: 10) {
+        if store.anyPairRequired {
+          pairRequiredBanner
+        }
+
+        if state.accounts.isEmpty && state.notices.isEmpty {
+          emptyStateView
+        } else {
+          ForEach(state.accounts) { account in
+            accountCard(account)
+          }
+
+          if !state.notices.isEmpty {
+            ForEach(state.notices) { notice in
+              noticeCard(notice)
+            }
+          }
+        }
+      }
+      .padding(12)
+    }
+    .frame(maxHeight: .infinity)
+  }
+
+  private var pairRequiredBanner: some View {
+    let hostsNeedingPair = store.activeSnapshots.filter {
+      if case .pairRequired = $0.state { return true }
+      return false
+    }
+    let names = hostsNeedingPair.map(\.label).joined(separator: " & ")
+    return HStack(spacing: 8) {
+      Image(systemName: "key.slash")
+        .foregroundStyle(.red)
+      VStack(alignment: .leading, spacing: 2) {
+        Text("\(names) needs pairing")
+          .font(.caption.weight(.semibold))
+        if let detail = hostsNeedingPair.first?.state.detail {
+          Text(detail)
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+        }
+      }
+      Spacer()
+      Button("Pair") {
+        pairHost = hostsNeedingPair.first?.host ?? .local
+        showingPairSheet = true
+      }
+      .controlSize(.small)
+    }
+    .padding(10)
+    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+  }
+
+  private var emptyStateView: some View {
+    VStack(spacing: 10) {
+      Image(systemName: "gauge.with.dots.needle.33percent")
+        .font(.title2)
+        .foregroundStyle(.secondary)
+      Text(store.anyPairRequired ? "Pair a local or remote host to start" : (store.allOffline ? "No connected servers" : "Waiting for usage limits…"))
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+      if store.anyPairRequired {
+        Button("Pair Host…") {
+          pairHost = .local
+          showingPairSheet = true
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+      }
+    }
+    .frame(maxWidth: .infinity)
+    .padding(.vertical, 32)
+  }
+
+  private func accountCard(_ account: AggregatedAccount) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(alignment: .firstTextBaseline, spacing: 6) {
+        Text(account.driverDisplayName)
+          .font(.headline)
+
+        if let plan = account.plan {
+          Text(plan)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(.primary.opacity(0.07), in: Capsule())
+            .foregroundStyle(.secondary)
+        }
+
+        Spacer()
+
+        if account.isStale {
+          Text("Stale")
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.orange.opacity(0.18), in: Capsule())
+            .foregroundStyle(.orange)
+        }
+
+        if account.updatedAt != .distantPast {
+          Text(relativeAge(account.updatedAt, relativeTo: store.now))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .help(account.updatedAt.formatted(date: .abbreviated, time: .shortened))
+        }
+      }
+
+      HStack(spacing: 6) {
+        if let subtitle = accountSubtitle(account) {
+          Text(subtitle)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+        Spacer()
+        provenancePills(account)
+      }
+
+      ForEach(account.limits, id: \.id) { window in
+        VStack(alignment: .leading, spacing: 4) {
+          HStack {
+            Text(window.label)
+              .font(.subheadline)
+              .lineLimit(1)
+            Spacer()
+            Text(window.usedPercent.formatted(.number.precision(.fractionLength(0...1))) + "% used")
+              .font(.subheadline.weight(.medium))
+              .monospacedDigit()
+          }
+          ProgressView(value: min(100, max(0, window.usedPercent)), total: 100)
+            .tint(barTint(percent: window.usedPercent, isStale: account.isStale))
+          if let reset = window.resetsAt {
+            Text(resetDescription(reset, relativeTo: store.now))
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+        }
+      }
+    }
+    .padding(12)
+    .background(.primary.opacity(account.isStale ? 0.025 : 0.045), in: RoundedRectangle(cornerRadius: 12))
+    .opacity(account.isStale ? 0.78 : 1.0)
+  }
+
+  private func noticeCard(_ notice: AggregatedNotice) -> some View {
+    HStack(alignment: .top, spacing: 8) {
+      Image(systemName: "exclamationmark.triangle.fill")
+        .foregroundStyle(.orange)
+        .font(.caption)
+        .padding(.top, 2)
+      VStack(alignment: .leading, spacing: 2) {
+        HStack {
+          Text(notice.title)
+            .font(.caption.weight(.semibold))
+            .lineLimit(1)
+          Spacer()
+          Text(notice.hostLabels.joined(separator: " · "))
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+        Text(notice.message)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .padding(10)
+    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+  }
+
+  private func provenancePills(_ account: AggregatedAccount) -> some View {
+    let tags = account.hostLabels + account.sourceLabels
+    return HStack(spacing: 4) {
+      ForEach(tags, id: \.self) { tag in
+        Text(tag)
+          .font(.system(size: 10, weight: .medium))
+          .padding(.horizontal, 5)
+          .padding(.vertical, 1.5)
+          .background(.primary.opacity(0.06), in: Capsule())
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+      }
+    }
+  }
+
+  private func accountSubtitle(_ account: AggregatedAccount) -> String? {
+    if let email = account.email {
+      return store.showFullEmails ? email : maskEmail(email)
+    }
+    return account.displayName
+  }
+
+  private func maskEmail(_ email: String) -> String {
+    let parts = email.split(separator: "@", maxSplits: 1)
+    guard parts.count == 2 else { return email }
+    let local = String(parts[0])
+    let domain = String(parts[1])
+    if local.count <= 2 {
+      return "\(local)@\(domain)"
+    }
+    let prefix = local.prefix(2)
+    let suffix = local.count >= 5 ? String(local.suffix(1)) : ""
+    return "\(prefix)…\(suffix)@\(domain)"
+  }
+
+  private func barTint(percent: Double, isStale: Bool) -> Color {
+    if isStale { return .secondary }
+    if percent >= 90 { return .red }
+    if percent >= 75 { return .orange }
+    return .accentColor
+  }
+
+  private func relativeAge(_ date: Date, relativeTo now: Date) -> String {
+    let elapsed = Int(now.timeIntervalSince(date))
+    if elapsed < 45 { return "Just now" }
+    if elapsed < 3600 { return "\(elapsed / 60)m ago" }
+    if elapsed < 86400 { return "\(elapsed / 3600)h ago" }
+    return "\(elapsed / 86400)d ago"
+  }
+
+  private func resetDescription(_ reset: Date, relativeTo now: Date) -> String {
+    let remaining = Int(reset.timeIntervalSince(now))
+    let formattedDate = reset.formatted(.dateTime.weekday(.abbreviated).day().month().hour().minute())
+    if remaining <= 0 {
+      return "Resets soon · \(formattedDate)"
+    }
+    let days = remaining / 86400
+    let hours = (remaining % 86400) / 3600
+    let mins = (remaining % 3600) / 60
+    let countdown: String
+    if days > 0 {
+      countdown = "in \(days)d \(hours)h"
+    } else if hours > 0 {
+      countdown = "in \(hours)h \(mins)m"
+    } else {
+      countdown = "in \(max(1, mins))m"
+    }
+    return "Resets \(countdown) (\(formattedDate))"
+  }
+
+  // MARK: - Footer
+
+  private var footerBar: some View {
+    HStack {
+      Text("Local time")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+      Spacer()
+      Button("Quit") {
+        NSApp.terminate(nil)
+      }
+      .buttonStyle(.plain)
+      .font(.caption)
+      .foregroundStyle(.secondary)
+      .keyboardShortcut("q", modifiers: .command)
+    }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 9)
+  }
+}
+
+// MARK: - Inline Pairing Sheet
+
+private struct PairHostView: View {
+  @ObservedObject var store: FeedStore
+  @Binding var selectedHost: HostKind
+  let onDone: () -> Void
+
+  @State private var remoteURL = ""
+  @State private var hostLabel = ""
+  @State private var credential = ""
+  @State private var errorMessage: String?
+  @State private var isSubmitting = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 11) {
+      HStack {
+        Text("Pair Host")
+          .font(.headline)
+        Spacer()
+        Button("Cancel") { onDone() }
+          .buttonStyle(.borderless)
+      }
+
+      Picker("Host", selection: $selectedHost) {
+        Text("Mac (Local)").tag(HostKind.local)
+        Text("Remote (HTTPS)").tag(HostKind.remote)
+      }
+      .pickerStyle(.segmented)
+
+      if selectedHost.isRemote {
+        VStack(alignment: .leading, spacing: 4) {
+          Text("Remote HTTPS Origin")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          TextField("https://your-host.example.com", text: $remoteURL)
+            .textFieldStyle(.roundedBorder)
+        }
+        VStack(alignment: .leading, spacing: 4) {
+          Text("Label (optional)")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          TextField("Ubuntu", text: $hostLabel)
+            .textFieldStyle(.roundedBorder)
+        }
+      }
+
+      VStack(alignment: .leading, spacing: 4) {
+        Text("One-time Pairing Token or Pairing Link")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+        SecureField("Paste token or pairing URL", text: $credential)
+          .textFieldStyle(.roundedBorder)
+        Text("Requests read-only orchestration:read access with a Secure Enclave DPoP key.")
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+      }
+
+      if let errorMessage {
+        Text(errorMessage)
+          .font(.caption)
+          .foregroundStyle(.red)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+
+      HStack {
+        Spacer()
+        Button(isSubmitting ? "Pairing…" : "Save & Connect") {
+          submit()
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(isSubmitting || credential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      }
+
+      Spacer()
+    }
+    .padding(14)
+  }
+
+  private func submit() {
+    errorMessage = nil
+    isSubmitting = true
+    let (extractedToken, extractedOrigin) = parsePairingInput(credential)
+    let urlToUse = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      ? extractedOrigin
+      : remoteURL
+
+    Task {
+      do {
+        try await store.pairHost(
+          host: selectedHost,
+          credential: extractedToken,
+          remoteURLString: selectedHost.isRemote ? urlToUse : nil,
+          customLabel: selectedHost.isRemote ? hostLabel : nil
+        )
+        await MainActor.run {
+          isSubmitting = false
+          onDone()
+        }
+      } catch {
+        await MainActor.run {
+          isSubmitting = false
+          errorMessage = error.localizedDescription
+        }
+      }
+    }
+  }
+
+  private func parsePairingInput(_ input: String) -> (token: String, origin: String?) {
+    let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: trimmed),
+      let scheme = url.scheme?.lowercased(),
+      scheme == "http" || scheme == "https",
+      let host = url.host
+    else {
+      return (trimmed, nil)
+    }
+    var originComps = URLComponents()
+    originComps.scheme = scheme
+    originComps.host = host
+    originComps.port = url.port
+    let origin = originComps.string
+
+    if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+      if let qToken = comps.queryItems?.first(where: { $0.name == "token" || $0.name == "credential" })?.value,
+        !qToken.isEmpty
+      {
+        return (qToken, origin)
+      }
+      if let fragment = comps.fragment {
+        var fragComps = URLComponents()
+        fragComps.query = fragment
+        if let fToken = fragComps.queryItems?.first(where: { $0.name == "token" || $0.name == "credential" })?.value,
+          !fToken.isEmpty
+        {
+          return (fToken, origin)
+        }
+      }
+    }
+    return (trimmed, origin)
+  }
+}

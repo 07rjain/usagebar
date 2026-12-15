@@ -1,0 +1,374 @@
+import Foundation
+import UsageBarCore
+
+enum ProtocolAndAggregatorTests {
+  static func providerStatusesEventParsesAndUpdatesLimits() throws {
+    let payload: [String: Any] = [
+      "version": 1,
+      "type": "providerStatuses",
+      "payload": [
+        "providers": [
+          [
+            "instanceId": "claude-1",
+            "driver": "claudeAgent",
+            "enabled": true,
+            "displayName": "Claude",
+            "auth": [
+              "email": "dev@example.com",
+              "label": "Max",
+              "workspaceId": "ws-1",
+            ],
+            "usageLimits": [
+              "checkedAt": "2026-12-16T02:00:00.000Z",
+              "windows": [
+                [
+                  "id": "five_hour",
+                  "kind": "session",
+                  "label": "5-hour",
+                  "usedPercent": 42.5,
+                  "windowDurationMins": 300,
+                  "resetsAt": "2026-12-16T05:00:00Z",
+                ]
+              ],
+            ],
+          ]
+        ]
+      ],
+    ]
+
+    let event = ProtocolParser.parseServerConfigEvent(payload)
+    guard case .providerStatuses(let providers) = event else {
+      throw TestFailure.failed("Expected .providerStatuses, got \(event)")
+    }
+    try expectEqual(providers.count, 1)
+    try expectEqual(providers[0].driver, "claudeAgent")
+    try expectEqual(providers[0].plan, "Max")
+    try expectEqual(providers[0].usageLimits?.windows.first?.usedPercent, 42.5)
+  }
+
+  static func checkStampsUpdatedRefreshesTimestamps() throws {
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    let t1 = Date(timeIntervalSince1970: 1_700_000_600)
+
+    var providers = [
+      ProviderRecord(
+        instanceId: "p1",
+        driver: "codex",
+        enabled: true,
+        usageLimits: UsageLimits(
+          checkedAt: t0,
+          windows: [UsageWindow(id: "w1", label: "5h", usedPercent: 10)]
+        )
+      )
+    ]
+    var sources = [
+      UsageLimitSourceRecord(
+        id: "src1",
+        kind: "cliproxy",
+        label: "CLIProxyAPI",
+        checkedAt: t0,
+        accounts: [
+          SourceAccountRecord(
+            id: "acc1.json",
+            driver: "codex",
+            usageLimits: UsageLimits(
+              checkedAt: t0,
+              windows: [UsageWindow(id: "w1", label: "5h", usedPercent: 10)]
+            )
+          )
+        ]
+      )
+    ]
+
+    let stampEvent = ProtocolParser.parseServerConfigEvent([
+      "type": "checkStampsUpdated",
+      "payload": [
+        "providers": [
+          ["instanceId": "p1", "usageLimitsCheckedAt": t1.timeIntervalSince1970 * 1000]
+        ],
+        "usageLimitSources": [
+          [
+            "id": "src1",
+            "checkedAt": t1.timeIntervalSince1970 * 1000,
+            "accounts": [
+              ["index": 0, "id": "acc1.json", "checkedAt": t1.timeIntervalSince1970 * 1000]
+            ],
+          ]
+        ],
+      ],
+    ])
+
+    guard case .checkStampsUpdated(let pStamps, let sStamps) = stampEvent else {
+      throw TestFailure.failed("Expected checkStampsUpdated")
+    }
+    ProtocolParser.applyCheckStamps(
+      providers: &providers,
+      sources: &sources,
+      providerStamps: pStamps,
+      sourceStamps: sStamps
+    )
+    try expect(abs((providers[0].usageLimits?.checkedAt.timeIntervalSince1970 ?? 0) - t1.timeIntervalSince1970) < 0.01)
+    try expect(abs(sources[0].accounts[0].usageLimits.checkedAt.timeIntervalSince1970 - t1.timeIntervalSince1970) < 0.01)
+  }
+
+  static func deduplicationAsymmetricWorkspaceAndSingleWorkspaceInference() throws {
+    let now = Date(timeIntervalSince1970: 1_700_001_000)
+    let older = now.addingTimeInterval(-120)
+
+    let macFeed = FeedSnapshot(
+      host: .local,
+      label: "Mac",
+      state: .live,
+      providers: [
+        ProviderRecord(
+          instanceId: "codex-mac",
+          driver: "codex",
+          enabled: true,
+          email: "user@example.com",
+          plan: "Pro",
+          workspaceId: "ws-abc",
+          usageLimits: UsageLimits(
+            checkedAt: older,
+            windows: [UsageWindow(id: "5h", kind: .session, label: "5-hour", usedPercent: 30)]
+          )
+        )
+      ]
+    )
+
+    let remoteFeed = FeedSnapshot(
+      host: .remote,
+      label: "Ubuntu",
+      state: .live,
+      sources: [
+        UsageLimitSourceRecord(
+          id: "cliproxy-1",
+          kind: "cliproxy",
+          label: "CLIProxyAPI",
+          endpoint: "http://127.0.0.1:8317",
+          checkedAt: now,
+          accounts: [
+            SourceAccountRecord(
+              id: "codex-auth.json",
+              driver: "codex",
+              email: "USER@EXAMPLE.COM",
+              plan: "Pro",
+              workspaceId: nil,
+              usageLimits: UsageLimits(
+                checkedAt: now,
+                windows: [UsageWindow(id: "5h", kind: .session, label: "5-hour", usedPercent: 55)]
+              )
+            )
+          ]
+        )
+      ]
+    )
+
+    let agg = UsageAggregator.aggregate(feeds: [macFeed, remoteFeed], now: now)
+    try expectEqual(agg.accounts.count, 1, "Must deduplicate asymmetric workspaceId into single account")
+    try expectEqual(agg.accounts[0].limits.first?.usedPercent, 55, "Newer checkedAt must win")
+    try expectEqual(agg.accounts[0].hostLabels, ["Mac", "Ubuntu"])
+    try expectEqual(agg.accounts[0].sourceLabels, ["CLIProxyAPI"])
+    try expectEqual(agg.accounts[0].isStale, false)
+  }
+
+  static func deduplicationByCredentialFingerprintAndRemoteEndpointWithoutEmail() throws {
+    let now = Date(timeIntervalSince1970: 1_700_002_000)
+
+    let macFeed = FeedSnapshot(
+      host: .local,
+      state: .live,
+      providers: [
+        ProviderRecord(
+          instanceId: "claude-mac",
+          driver: "claudeAgent",
+          enabled: true,
+          email: nil,
+          usageLimits: UsageLimits(
+            checkedAt: now.addingTimeInterval(-30),
+            windows: [UsageWindow(id: "w", label: "5h", usedPercent: 20)],
+            credentialFingerprint: "fp-xyz-999"
+          )
+        )
+      ],
+      sources: [
+        UsageLimitSourceRecord(
+          id: "remote-proxy",
+          kind: "cliproxy",
+          label: "Shared CLIProxy",
+          endpoint: "https://proxy.example.com",
+          checkedAt: now,
+          accounts: [
+            SourceAccountRecord(
+              id: "acct-no-email.json",
+              driver: "antigravity",
+              email: nil,
+              usageLimits: UsageLimits(
+                checkedAt: now.addingTimeInterval(-10),
+                windows: [UsageWindow(id: "w", label: "Daily", usedPercent: 40)]
+              )
+            )
+          ]
+        )
+      ]
+    )
+
+    let remoteFeed = FeedSnapshot(
+      host: .remote,
+      state: .live,
+      sources: [
+        UsageLimitSourceRecord(
+          id: "cliproxy-remote",
+          kind: "cliproxy",
+          label: "Shared CLIProxy",
+          endpoint: "https://proxy.example.com",
+          checkedAt: now,
+          accounts: [
+            SourceAccountRecord(
+              id: "claude-no-email.json",
+              driver: "claudeAgent",
+              email: nil,
+              usageLimits: UsageLimits(
+                checkedAt: now,
+                windows: [UsageWindow(id: "w", label: "5h", usedPercent: 25)],
+                credentialFingerprint: "fp-xyz-999"
+              )
+            ),
+            SourceAccountRecord(
+              id: "acct-no-email.json",
+              driver: "antigravity",
+              email: nil,
+              usageLimits: UsageLimits(
+                checkedAt: now,
+                windows: [UsageWindow(id: "w", label: "Daily", usedPercent: 48)]
+              )
+            ),
+          ]
+        )
+      ]
+    )
+
+    let agg = UsageAggregator.aggregate(feeds: [macFeed, remoteFeed], now: now)
+    try expectEqual(agg.accounts.count, 2)
+    let claude = agg.accounts.first { $0.driver == "claudeAgent" }
+    let ag = agg.accounts.first { $0.driver == "antigravity" }
+    try expectEqual(claude?.limits.first?.usedPercent, 25)
+    try expectEqual(ag?.limits.first?.usedPercent, 48)
+  }
+
+  static func httpQuotaAccountsDeduplication() throws {
+    let now = Date(timeIntervalSince1970: 1_700_002_500)
+    let mac = FeedSnapshot(
+      host: .local,
+      state: .live,
+      sources: [
+        UsageLimitSourceRecord(
+          id: "http-1",
+          kind: "http",
+          label: "Team Quota",
+          endpoint: "https://quota.example.com/v1/limits",
+          checkedAt: now.addingTimeInterval(-60),
+          quotaAccounts: [
+            QuotaAccountRecord(
+              id: "team-a",
+              label: "Engineering Pool",
+              windows: [UsageWindow(id: "monthly", kind: .monthly, label: "Monthly", usedPercent: 60)]
+            )
+          ]
+        )
+      ]
+    )
+    let remote = FeedSnapshot(
+      host: .remote,
+      state: .live,
+      sources: [
+        UsageLimitSourceRecord(
+          id: "http-2",
+          kind: "http",
+          label: "Team Quota",
+          endpoint: "https://quota.example.com/v1/limits",
+          checkedAt: now,
+          quotaAccounts: [
+            QuotaAccountRecord(
+              id: "team-a",
+              label: "Engineering Pool",
+              windows: [UsageWindow(id: "monthly", kind: .monthly, label: "Monthly", usedPercent: 64)]
+            )
+          ]
+        )
+      ]
+    )
+    let agg = UsageAggregator.aggregate(feeds: [mac, remote], now: now)
+    try expectEqual(agg.accounts.count, 1)
+    try expectEqual(agg.accounts[0].limits.first?.usedPercent, 64)
+  }
+
+  static func offlineHostMarksAccountsStaleAndProbeFailureProducesNotice() throws {
+    let now = Date(timeIntervalSince1970: 1_700_003_000)
+
+    let remoteOffline = FeedSnapshot(
+      host: .remote,
+      label: "Ubuntu",
+      state: .offline("Network unreachable"),
+      sources: [
+        UsageLimitSourceRecord(
+          id: "cliproxy",
+          kind: "cliproxy",
+          label: "CLIProxyAPI",
+          checkedAt: now,
+          accounts: [
+            SourceAccountRecord(
+              id: "good.json",
+              driver: "codex",
+              email: "ok@example.com",
+              usageLimits: UsageLimits(
+                checkedAt: now,
+                windows: [UsageWindow(id: "5h", label: "5h", usedPercent: 80)]
+              )
+            ),
+            SourceAccountRecord(
+              id: "broken.json",
+              driver: "claudeAgent",
+              email: "broken@example.com",
+              usageLimits: UsageLimits(
+                checkedAt: now,
+                windows: [],
+                unavailable: UsageUnavailable(reason: "probeFailed", message: "Upstream 502")
+              )
+            ),
+          ]
+        )
+      ]
+    )
+
+    let agg = UsageAggregator.aggregate(feeds: [remoteOffline], now: now)
+    try expectEqual(agg.accounts.count, 1)
+    try expectEqual(agg.accounts[0].isStale, true)
+    try expectEqual(agg.notices.count, 1)
+    try expect(agg.notices[0].message.contains("Upstream 502"))
+  }
+
+  static func oAuthErrorClassificationDistinguishesClockSkewFromRevocation() throws {
+    let skewBody = Data(#"{"code":"auth_invalid","reason":"invalid_credential","dpopFailureReason":"time_window"}"#.utf8)
+    let skew = ProtocolParser.classifyOAuthError(statusCode: 401, body: skewBody)
+    if case .retryable = skew {
+      // ok
+    } else {
+      throw TestFailure.failed("DPoP time_window must be retryable: \(skew)")
+    }
+
+    let revokedBody = Data(#"{"code":"auth_invalid","reason":"invalid_credential","credentialFailureReason":"revoked"}"#.utf8)
+    let revoked = ProtocolParser.classifyOAuthError(statusCode: 401, body: revokedBody)
+    if case .pairRequired = revoked {
+      // ok
+    } else {
+      throw TestFailure.failed("Revoked token must trigger pairRequired: \(revoked)")
+    }
+
+    let serverErr = ProtocolParser.classifyOAuthError(statusCode: 503, body: Data())
+    if case .retryable = serverErr {
+      // ok
+    } else {
+      throw TestFailure.failed("HTTP 503 must be retryable")
+    }
+  }
+}

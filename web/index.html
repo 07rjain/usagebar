@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UsageBar — Native macOS Menu-Bar AI Usage Limits</title>
+  <meta name="description" content="A lightweight native Swift menu-bar app for macOS showing real-time AI subscription limits across Mac, remote HTTPS servers, and CLIProxyAPI without duplicates." />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <style>
+    :root {
+      --bg: #080a10;
+      --surface: #111521;
+      --surface-2: #171c2b;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f3f6fb;
+      --muted: #98a2b3;
+      --accent: #34d399;
+      --accent-2: #38bdf8;
+      --warn: #fb923c;
+      --danger: #f87171;
+      --radius: 16px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+      background:
+        radial-gradient(900px 460px at 50% -80px, rgba(52, 211, 153, 0.14), transparent 65%),
+        radial-gradient(700px 420px at 85% 12%, rgba(56, 189, 248, 0.10), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    .container {
+      max-width: 1060px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 22px 0;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 650;
+      font-size: 17px;
+      letter-spacing: -0.02em;
+    }
+
+    .brand img { width: 28px; height: 28px; border-radius: 7px; }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    .nav-links a:hover { color: var(--text); }
+
+    .hero {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 48px;
+      align-items: center;
+      padding: 52px 0 64px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--accent);
+      background: rgba(52, 211, 153, 0.10);
+      border: 1px solid rgba(52, 211, 153, 0.25);
+      padding: 5px 12px;
+      border-radius: 999px;
+      margin-bottom: 18px;
+    }
+
+    h1 {
+      font-size: clamp(34px, 4.6vw, 50px);
+      line-height: 1.08;
+      letter-spacing: -0.035em;
+      font-weight: 700;
+      margin-bottom: 18px;
+    }
+
+    .lead {
+      font-size: 17px;
+      color: var(--muted);
+      max-width: 520px;
+      margin-bottom: 28px;
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      padding: 12px 20px;
+      border-radius: 11px;
+      font-size: 14.5px;
+      font-weight: 600;
+      transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+
+    .btn:active { transform: translateY(1px); }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #34d399, #10b981);
+      color: #052014;
+      box-shadow: 0 10px 30px rgba(52, 211, 153, 0.22);
+    }
+
+    .btn-primary:hover { filter: brightness(1.06); }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary:hover { background: var(--surface-2); }
+
+    .install-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 11px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      max-width: 520px;
+      margin-bottom: 12px;
+    }
+
+    .install-box code {
+      font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+      color: #d7e3f4;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    .copy-btn {
+      flex-shrink: 0;
+      background: rgba(255, 255, 255, 0.07);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+
+    .copy-btn:hover { background: rgba(255, 255, 255, 0.13); }
+
+    .subnote {
+      font-size: 12.5px;
+      color: var(--muted);
+      max-width: 520px;
+    }
+
+    .subnote code {
+      font-family: "SF Mono", ui-monospace, monospace;
+      font-size: 11.5px;
+      background: rgba(255, 255, 255, 0.06);
+      padding: 2px 5px;
+      border-radius: 5px;
+      color: #d7e3f4;
+    }
+
+    /* Popover Preview */
+    .preview-shell {
+      position: relative;
+      background: rgba(21, 25, 38, 0.92);
+      border: 1px solid var(--border-strong);
+      border-radius: 18px;
+      box-shadow: 0 32px 80px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255,255,255,0.03) inset;
+      overflow: hidden;
+      backdrop-filter: blur(20px);
+    }
+
+    .preview-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .preview-title { font-size: 15px; font-weight: 650; margin-bottom: 4px; }
+
+    .host-row { display: flex; gap: 12px; font-size: 11.5px; color: var(--muted); }
+    .dot { display: inline-block; width: 7px; height: 7px; border-radius: 99px; background: var(--accent); margin-right: 5px; vertical-align: middle; }
+
+    .preview-body { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+
+    .card-mock {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 12px;
+      padding: 12px;
+    }
+
+    .card-top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; }
+    .card-name { font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 6px; }
+    .badge {
+      font-size: 10px;
+      font-weight: 500;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--muted);
+    }
+    .age { font-size: 11px; color: var(--muted); }
+
+    .card-sub { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; color: var(--muted); margin-bottom: 10px; }
+    .tags { display: flex; gap: 4px; }
+
+    .metric { margin-bottom: 9px; }
+    .metric:last-child { margin-bottom: 0; }
+    .metric-row { display: flex; justify-content: space-between; font-size: 12.5px; margin-bottom: 4px; }
+    .metric-pct { font-variant-numeric: tabular-nums; font-weight: 550; }
+    .bar { height: 6px; border-radius: 99px; background: rgba(255, 255, 255, 0.09); overflow: hidden; margin-bottom: 4px; }
+    .bar > span { display: block; height: 100%; border-radius: 99px; }
+    .bar-ok > span { background: var(--accent-2); }
+    .bar-warn > span { background: var(--warn); }
+    .bar-high > span { background: var(--danger); }
+    .reset { font-size: 11px; color: var(--muted); }
+
+    .preview-footer {
+      display: flex;
+      justify-content: space-between;
+      padding: 9px 16px;
+      border-top: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    /* Features */
+    .section { padding: 40px 0 56px; }
+    .section-title { font-size: 24px; letter-spacing: -0.025em; margin-bottom: 8px; }
+    .section-sub { color: var(--muted); font-size: 15px; margin-bottom: 28px; }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+    }
+
+    .feat {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+    }
+
+    .feat h3 { font-size: 15.5px; margin-bottom: 6px; letter-spacing: -0.01em; }
+    .feat p { font-size: 13.5px; color: var(--muted); }
+
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+    }
+
+    .step {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+    }
+
+    .step-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      background: rgba(52, 211, 153, 0.14);
+      color: var(--accent);
+      font-weight: 700;
+      font-size: 13px;
+      margin-bottom: 10px;
+    }
+
+    .step h3 { font-size: 15px; margin-bottom: 6px; }
+    .step p { font-size: 13.5px; color: var(--muted); }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 28px 0 42px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    footer a:hover { color: var(--text); }
+
+    @media (max-width: 860px) {
+      .hero { grid-template-columns: 1fr; padding-top: 28px; }
+      .grid, .steps { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <nav>
+      <a class="brand" href="/">
+        <img src="/favicon.svg" alt="UsageBar icon" />
+        <span>UsageBar</span>
+      </a>
+      <div class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#setup">Setup</a>
+        <a href="https://github.com/07rjain/usagebar/releases/latest" target="_blank" rel="noreferrer">Releases</a>
+        <a href="https://github.com/07rjain/usagebar" target="_blank" rel="noreferrer">GitHub</a>
+      </div>
+    </nav>
+
+    <section class="hero">
+      <div>
+        <div class="pill">Native macOS 14+ · Apple Silicon · Open Source</div>
+        <h1>Every AI subscription limit, right in your menu bar.</h1>
+        <p class="lead">
+          UsageBar is a tiny Swift menu-bar app that aggregates real-time quota windows across your Mac, remote HTTPS hosts, and CLIProxyAPI—deduplicated cleanly with zero Electron overhead.
+        </p>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" href="https://github.com/07rjain/usagebar/releases/latest/download/UsageBar-macOS-arm64.dmg">
+            Download DMG (macOS arm64)
+          </a>
+          <a class="btn btn-secondary" href="https://github.com/07rjain/usagebar/releases/latest/download/UsageBar-macOS-arm64.zip">
+            Download ZIP
+          </a>
+          <a class="btn btn-secondary" href="https://github.com/07rjain/usagebar" target="_blank" rel="noreferrer">
+            View Source
+          </a>
+        </div>
+
+        <div class="install-box">
+          <code id="install-cmd">curl -fsSL https://usagebar.subdomain.wtf/install.sh | zsh</code>
+          <button class="copy-btn" type="button" onclick="copyInstall()">Copy</button>
+        </div>
+
+        <p class="subnote">
+          Terminal install verifies SHA-256 and clears macOS quarantine automatically. If installing manually via DMG (ad-hoc signed), run <code>xattr -dr com.apple.quarantine /Applications/UsageBar.app</code>.
+        </p>
+      </div>
+
+      <div class="preview-shell" aria-label="UsageBar popover preview">
+        <div class="preview-header">
+          <div>
+            <div class="preview-title">UsageBar</div>
+            <div class="host-row">
+              <span><span class="dot"></span>Mac</span>
+              <span><span class="dot"></span>Ubuntu</span>
+            </div>
+          </div>
+          <div style="color: var(--muted); font-size: 13px;">↻ &nbsp; ⋯</div>
+        </div>
+
+        <div class="preview-body">
+          <div class="card-mock">
+            <div class="card-top">
+              <div class="card-name">Claude <span class="badge">Max</span></div>
+              <span class="age">Just now</span>
+            </div>
+            <div class="card-sub">
+              <span>al…x@example.com</span>
+              <div class="tags"><span class="badge">Mac</span><span class="badge">Ubuntu</span></div>
+            </div>
+            <div class="metric">
+              <div class="metric-row"><span>5-hour session</span><span class="metric-pct">38% used</span></div>
+              <div class="bar bar-ok"><span style="width: 38%"></span></div>
+              <div class="reset">Resets in 2h 14m (Tue 5:40 AM)</div>
+            </div>
+            <div class="metric">
+              <div class="metric-row"><span>Weekly all models</span><span class="metric-pct">79% used</span></div>
+              <div class="bar bar-warn"><span style="width: 79%"></span></div>
+              <div class="reset">Resets in 2d 6h (Thu 10:00 AM)</div>
+            </div>
+          </div>
+
+          <div class="card-mock">
+            <div class="card-top">
+              <div class="card-name">Codex <span class="badge">Pro</span></div>
+              <span class="age">1m ago</span>
+            </div>
+            <div class="card-sub">
+              <span>al…x@example.com</span>
+              <div class="tags"><span class="badge">Ubuntu</span><span class="badge">CLIProxyAPI</span></div>
+            </div>
+            <div class="metric">
+              <div class="metric-row"><span>5-hour window</span><span class="metric-pct">92% used</span></div>
+              <div class="bar bar-high"><span style="width: 92%"></span></div>
+              <div class="reset">Resets in 41m (Tue 4:07 AM)</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="preview-footer">
+          <span>Local time</span>
+          <span>Quit</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <h2 class="section-title">Built for accuracy, privacy, and zero clutter</h2>
+      <p class="section-sub">Pure Swift 6 + SwiftUI/AppKit. No cloned Electron windows, no weekly re-login chores.</p>
+      <div class="grid">
+        <div class="feat">
+          <h3>Zero-Duplicate Aggregation</h3>
+          <p>Deduplicates identical accounts across Mac, remote Ubuntu hosts, and CLIProxyAPI via normalized email, credential fingerprints, single-workspace inference, and shared endpoint matching.</p>
+        </div>
+        <div class="feat">
+          <h3>Hardware-Bound DPoP Auth</h3>
+          <p>Pairs with read-only <code>orchestration:read</code> scope using Apple Silicon Secure Enclave P-256 keys and automatic 30-day sliding token renewal across sleep/wake cycles.</p>
+        </div>
+        <div class="feat">
+          <h3>Always-Fresh Streaming</h3>
+          <p>Listens to live provider status updates, check-stamp deltas, and usage limit sources with a 45-second WebSocket liveness watchdog, periodic refresh, and explicit staleness flags.</p>
+        </div>
+        <div class="feat">
+          <h3>Notch &amp; Multi-Display Ready</h3>
+          <p>Automatically detects hidden menu-bar icons behind MacBook notches and clamps fallback popovers inside your visible screen frame. Dynamic gauge icon surfaces &ge;75% spikes.</p>
+        </div>
+        <div class="feat">
+          <h3>Private Local Storage</h3>
+          <p>Configuration and session metadata live in <code>~/.config/usagebar</code> with strict <code>0700</code>/<code>0600</code> permissions and automatic Time Machine backup exclusion.</p>
+        </div>
+        <div class="feat">
+          <h3>Visible Failures, Never Silent</h3>
+          <p>When a host goes offline or an upstream quota probe fails, UsageBar flags stale cards and surfaces inline probe notices instead of hiding accounts or showing outdated green dots.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="setup" class="section">
+      <h2 class="section-title">Up and running in 30 seconds</h2>
+      <p class="section-sub">Pair once per host—no config JSON hand-editing required.</p>
+      <div class="steps">
+        <div class="step">
+          <div class="step-num">1</div>
+          <h3>Install UsageBar</h3>
+          <p>Run the one-line terminal installer above, or drag <code>UsageBar.app</code> from the DMG into Applications.</p>
+        </div>
+        <div class="step">
+          <div class="step-num">2</div>
+          <h3>Pair Local or Remote Host</h3>
+          <p>Click the gauge icon in your menu bar, open <strong>⋯ &rarr; Pair Local Mac…</strong> or <strong>Pair Remote Host…</strong>, and paste a one-time pairing token or pairing link.</p>
+        </div>
+        <div class="step">
+          <div class="step-num">3</div>
+          <h3>Leave It Running</h3>
+          <p>Enable <strong>Launch at login</strong> in the menu. UsageBar silently renews its Secure Enclave DPoP session and reconnects after sleep.</p>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <span>UsageBar · MIT Licensed · Not affiliated with any AI provider.</span>
+      <div style="display:flex; gap:18px;">
+        <a href="https://github.com/07rjain/usagebar" target="_blank" rel="noreferrer">GitHub</a>
+        <a href="https://github.com/07rjain/usagebar/releases/latest" target="_blank" rel="noreferrer">Latest Release</a>
+        <a href="https://github.com/07rjain/usagebar/releases/latest/download/SHA256SUMS.txt" target="_blank" rel="noreferrer">SHA-256 Checksums</a>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    function copyInstall() {
+      const cmd = document.getElementById('install-cmd').textContent;
+      navigator.clipboard.writeText(cmd).then(() => {
+        const btn = document.querySelector('.copy-btn');
+        btn.textContent = 'Copied!';
+        setTimeout(() => (btn.textContent = 'Copy'), 1600);
+      });
+    }
+  </script>
+</body>
+</html>

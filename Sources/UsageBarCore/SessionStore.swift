@@ -17,6 +17,13 @@ public enum SessionStoreError: Error, LocalizedError {
 public enum LoadedCredential: Sendable, Equatable {
   case session(Session)
   case bootstrap(BootstrapCredential)
+
+  public var environmentId: String {
+    switch self {
+    case .session(let s): return s.environmentId
+    case .bootstrap(let b): return b.environmentId
+    }
+  }
 }
 
 public struct SessionStore: Sendable {
@@ -31,15 +38,15 @@ public struct SessionStore: Sendable {
     }
   }
 
-  public func sessionURL(for host: HostKind) -> URL {
+  public func sessionURL(for host: HostID) -> URL {
     directory.appendingPathComponent("\(host.rawValue).session")
   }
 
-  public func bootstrapURL(for host: HostKind) -> URL {
+  public func bootstrapURL(for host: HostID) -> URL {
     directory.appendingPathComponent("\(host.rawValue).pair")
   }
 
-  public func revokedSessionURL(for host: HostKind) -> URL {
+  public func revokedSessionURL(for host: HostID) -> URL {
     directory.appendingPathComponent("\(host.rawValue).session.revoked")
   }
 
@@ -54,14 +61,43 @@ public struct SessionStore: Sendable {
     excludeFromBackup(directory)
   }
 
-  public func hasConfiguration(for host: HostKind) -> Bool {
+  public func hasConfiguration(for host: HostID) -> Bool {
     let fm = FileManager.default
     return fm.fileExists(atPath: bootstrapURL(for: host).path)
       || fm.fileExists(atPath: sessionURL(for: host).path)
   }
 
+  /// Discovers all configured hosts in `~/.config/usagebar` (always putting `.local` first).
+  public func listConfiguredHosts() -> [HostID] {
+    var hosts = Set<HostID>([.local])
+    let fm = FileManager.default
+    if let items = try? fm.contentsOfDirectory(atPath: directory.path) {
+      for name in items {
+        if name.hasPrefix(".") { continue }
+        if name.hasSuffix(".session") {
+          let raw = String(name.dropLast(".session".count))
+          if !raw.isEmpty { hosts.insert(HostID(rawValue: raw)) }
+        } else if name.hasSuffix(".pair") {
+          let raw = String(name.dropLast(".pair".count))
+          if !raw.isEmpty { hosts.insert(HostID(rawValue: raw)) }
+        }
+      }
+    }
+    return hosts.sorted()
+  }
+
+  /// Returns an existing configured HostID whose credential matches `environmentId`, if any.
+  public func configuredHost(forEnvironmentId environmentId: String) -> HostID? {
+    for host in listConfiguredHosts() {
+      if let loaded = try? loadCredential(for: host), loaded.environmentId == environmentId {
+        return host
+      }
+    }
+    return nil
+  }
+
   /// Checks `*.pair` FIRST so dropping a new pairing file always overrides a stale/revoked session.
-  public func loadCredential(for host: HostKind) throws -> LoadedCredential {
+  public func loadCredential(for host: HostID) throws -> LoadedCredential {
     let fm = FileManager.default
     let pairPath = bootstrapURL(for: host)
     if fm.fileExists(atPath: pairPath.path) {
@@ -82,28 +118,37 @@ public struct SessionStore: Sendable {
     throw SessionStoreError.missingCredential
   }
 
-  public func saveSession(_ session: Session, for host: HostKind) throws {
+  public func saveSession(_ session: Session, for host: HostID) throws {
     try ensureHardenedDirectory()
     let data = try JSONEncoder().encode(session)
     let dest = sessionURL(for: host)
     try writePrivateFile(data, to: dest)
   }
 
-  public func saveBootstrap(_ bootstrap: BootstrapCredential, for host: HostKind) throws {
+  public func saveBootstrap(_ bootstrap: BootstrapCredential, for host: HostID) throws {
     try ensureHardenedDirectory()
     let data = try JSONEncoder().encode(bootstrap)
     let dest = bootstrapURL(for: host)
     try writePrivateFile(data, to: dest)
   }
 
-  public func removeBootstrap(for host: HostKind) throws {
+  public func removeBootstrap(for host: HostID) throws {
     let path = bootstrapURL(for: host)
     if FileManager.default.fileExists(atPath: path.path) {
       try FileManager.default.removeItem(at: path)
     }
   }
 
-  public func quarantineSession(for host: HostKind) {
+  public func forgetHost(_ host: HostID) {
+    let fm = FileManager.default
+    for url in [sessionURL(for: host), bootstrapURL(for: host), revokedSessionURL(for: host)] {
+      if fm.fileExists(atPath: url.path) {
+        try? fm.removeItem(at: url)
+      }
+    }
+  }
+
+  public func quarantineSession(for host: HostID) {
     let fm = FileManager.default
     let src = sessionURL(for: host)
     guard fm.fileExists(atPath: src.path) else { return }
@@ -146,11 +191,13 @@ public struct SessionStore: Sendable {
       url = nil
     }
     let label = (dict["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let allowAuto = dict["allowPeerAutoPair"] as? Bool
     return BootstrapCredential(
       credential: credential,
       environmentId: envId,
       url: url,
-      label: label?.isEmpty == true ? nil : label
+      label: label?.isEmpty == true ? nil : label,
+      allowPeerAutoPair: allowAuto
     )
   }
 

@@ -1,11 +1,12 @@
 import Foundation
 
 public actor FeedClient {
-  public let host: HostKind
+  public let host: HostID
   private let store: SessionStore
   private let stateDirectory: URL
   private let httpClient: URLSession
   private let onUpdate: @Sendable (FeedSnapshot) -> Void
+  private let onPeerPaired: @Sendable (HostID) -> Void
 
   private var snapshot: FeedSnapshot
   private var activeSocket: URLSessionWebSocketTask?
@@ -14,6 +15,9 @@ public actor FeedClient {
 
   private var sequence = 1
   private var pendingRefreshIds = Set<String>()
+  private var pendingPeerNamesIds = Set<String>()
+  private var pendingPeerPairRequests = [String: String]() // requestId -> environmentId
+  private var inFlightPeerAutoPairs = Set<String>()
   private var forceRenew = false
   private var stopped = false
 
@@ -24,15 +28,17 @@ public actor FeedClient {
   private let pairPollIntervalSeconds: TimeInterval = 5
 
   public init(
-    host: HostKind,
+    host: HostID,
     store: SessionStore = SessionStore(),
     stateDirectory: URL = RuntimeDiscovery.defaultStateDirectory(),
-    onUpdate: @escaping @Sendable (FeedSnapshot) -> Void
+    onUpdate: @escaping @Sendable (FeedSnapshot) -> Void,
+    onPeerPaired: @escaping @Sendable (HostID) -> Void = { _ in }
   ) {
     self.host = host
     self.store = store
     self.stateDirectory = stateDirectory
     self.onUpdate = onUpdate
+    self.onPeerPaired = onPeerPaired
     self.snapshot = FeedSnapshot(host: host, state: .connecting)
 
     let config = URLSessionConfiguration.ephemeral
@@ -78,6 +84,16 @@ public actor FeedClient {
     emit()
     Task { [weak self] in
       await self?.sendRefreshRPC(on: ws)
+      await self?.sendPeerLinksNamesRPC(on: ws)
+    }
+  }
+
+  public func syncLinkedPeers() {
+    guard let ws = activeSocket, snapshot.state.isLive else { return }
+    snapshot.peerIssues.removeAll()
+    emit()
+    Task { [weak self] in
+      await self?.sendPeerLinksNamesRPC(on: ws)
     }
   }
 
@@ -105,7 +121,7 @@ public actor FeedClient {
         case .pairRequired(let msg):
           snapshot.state = .pairRequired(msg)
           snapshot.isRefreshing = false
-          pendingRefreshIds.removeAll()
+          clearPendingRPCs()
           emit()
           closeActiveSocket()
           await waitUntilPairOrWake()
@@ -128,7 +144,7 @@ public actor FeedClient {
       } catch let err as SessionStoreError {
         snapshot.state = .pairRequired(err.localizedDescription)
         snapshot.isRefreshing = false
-        pendingRefreshIds.removeAll()
+        clearPendingRPCs()
         emit()
         closeActiveSocket()
         await waitUntilPairOrWake()
@@ -143,7 +159,7 @@ public actor FeedClient {
 
       closeActiveSocket()
       snapshot.isRefreshing = false
-      pendingRefreshIds.removeAll()
+      clearPendingRPCs()
       emit()
 
       if stopped || Task.isCancelled { break }
@@ -158,6 +174,13 @@ public actor FeedClient {
       await sleepInterruptible(seconds: retryDelay)
       retryDelay = min(120, retryDelay * 2)
     }
+  }
+
+  private func clearPendingRPCs() {
+    pendingRefreshIds.removeAll()
+    pendingPeerNamesIds.removeAll()
+    pendingPeerPairRequests.removeAll()
+    inFlightPeerAutoPairs.removeAll()
   }
 
   private func waitUntilPairOrWake() async {
@@ -201,6 +224,7 @@ public actor FeedClient {
     let loaded = try store.loadCredential(for: host)
     var session: Session
     let isBootstrap: Bool
+    let requestPeerAutoPairScope: Bool
 
     switch loaded {
     case .bootstrap(let bootstrap):
@@ -215,16 +239,19 @@ public actor FeedClient {
         label: bootstrap.label
       )
       isBootstrap = true
+      requestPeerAutoPairScope = bootstrap.allowPeerAutoPair ?? false
 
     case .session(let existing):
       session = existing
       isBootstrap = false
+      requestPeerAutoPairScope = existing.hasPeerAutoPairScope
     }
 
+    snapshot.environmentId = session.environmentId
     if let customLabel = session.label, !customLabel.isEmpty {
       snapshot.label = customLabel
     } else {
-      snapshot.label = host.displayName
+      snapshot.label = host.defaultDisplayName
     }
 
     let (baseURL, envLabel) = try await verifyOrigin(for: session)
@@ -234,9 +261,16 @@ public actor FeedClient {
 
     let needsExchange = isBootstrap || forceRenew || session.expires.timeIntervalSinceNow <= renewalLeadSeconds
     if needsExchange {
-      session = try await exchangeToken(session, isInitialBootstrap: isBootstrap, at: baseURL)
+      session = try await exchangeToken(
+        session,
+        isInitialBootstrap: isBootstrap,
+        requestPeerAutoPairScope: requestPeerAutoPairScope,
+        at: baseURL
+      )
       forceRenew = false
     }
+
+    snapshot.canAutoPairPeers = session.hasPeerAutoPairScope
 
     let ticket = try await fetchWebSocketTicket(session: session, at: baseURL, alreadyRenewed: needsExchange)
     let wsURL = try buildWebSocketURL(baseURL: baseURL, ticket: ticket, session: session)
@@ -270,7 +304,7 @@ public actor FeedClient {
     }
 
     sequence = 1
-    pendingRefreshIds.removeAll()
+    clearPendingRPCs()
     try await sendRPC(
       on: ws,
       tag: "subscribeServerConfig",
@@ -282,6 +316,9 @@ public actor FeedClient {
         "checkStampDeltas": true,
       ]
     )
+
+    // Discover all interconnected peer environments on this host
+    await sendPeerLinksNamesRPC(on: ws)
 
     while !Task.isCancelled && !stopped {
       let message = try await ws.receive()
@@ -312,19 +349,29 @@ public actor FeedClient {
 
       case "Exit":
         let reqId = dict["requestId"] as? String
+        let exitDict = dict["exit"] as? [String: Any] ?? [:]
+
         if reqId == "1" {
           throw FeedLoopError.retryable("Config stream closed by server.")
         }
+
         if let reqId, pendingRefreshIds.remove(reqId) != nil {
           if pendingRefreshIds.isEmpty {
             snapshot.isRefreshing = false
           }
-          if (dict["exit"] as? [String: Any])?["_tag"] as? String == "Failure" {
+          if exitDict["_tag"] as? String == "Failure" {
             snapshot.lastRefreshError = "Refresh failed"
           } else {
             snapshot.lastRefreshError = nil
           }
           emit()
+        } else if let reqId, pendingPeerNamesIds.remove(reqId) != nil {
+          if let peers = ProtocolParser.parsePeerLinksNames(exitDict: exitDict) {
+            await handleDiscoveredPeers(peers, on: ws)
+          }
+        } else if let reqId, let peerEnvId = pendingPeerPairRequests.removeValue(forKey: reqId) {
+          let outcome = ProtocolParser.parsePeerPairClientOutcome(exitDict: exitDict)
+          await handlePeerPairOutcome(outcome, requestedEnvId: peerEnvId)
         }
 
       default:
@@ -362,6 +409,122 @@ public actor FeedClient {
       break
     }
   }
+
+  // MARK: - Transitive Peer Discovery & Auto-Pairing
+
+  private func sendPeerLinksNamesRPC(on ws: URLSessionWebSocketTask) async {
+    guard activeSocket === ws else { return }
+    if let reqId = try? await sendRPC(on: ws, tag: "peerLinks.names", payload: [:]) {
+      pendingPeerNamesIds.insert(reqId)
+    }
+  }
+
+  private func handleDiscoveredPeers(_ peers: [PeerLinkSummary], on ws: URLSessionWebSocketTask) async {
+    snapshot.discoveredPeers = peers
+    emit()
+
+    guard snapshot.canAutoPairPeers, activeSocket === ws else { return }
+
+    for peer in peers {
+      if peer.environmentId == snapshot.environmentId { continue }
+      if store.configuredHost(forEnvironmentId: peer.environmentId) != nil { continue }
+      if inFlightPeerAutoPairs.contains(peer.environmentId) { continue }
+
+      inFlightPeerAutoPairs.insert(peer.environmentId)
+      if let reqId = try? await sendRPC(
+        on: ws,
+        tag: "peerLinks.pairClient",
+        payload: ["environmentId": peer.environmentId]
+      ) {
+        pendingPeerPairRequests[reqId] = peer.environmentId
+      } else {
+        inFlightPeerAutoPairs.remove(peer.environmentId)
+      }
+    }
+  }
+
+  private func handlePeerPairOutcome(_ outcome: PeerPairClientOutcome, requestedEnvId: String) async {
+    defer { inFlightPeerAutoPairs.remove(requestedEnvId) }
+
+    switch outcome {
+    case .credential(let envId, let label, let urls, let credential):
+      guard let verifiedURL = await resolveReachablePeerOrigin(urls: urls, expectedEnvironmentId: envId) else {
+        snapshot.peerIssues[envId] = "Could not reach \(label) over HTTPS to finish auto-pairing."
+        emit()
+        return
+      }
+      let peerHost = HostID.peer(environmentId: envId)
+      // Auto-paired peer sessions are strictly read-only (`orchestration:read`).
+      let bootstrap = BootstrapCredential(
+        credential: credential,
+        environmentId: envId,
+        url: verifiedURL,
+        label: label,
+        allowPeerAutoPair: false
+      )
+      do {
+        try store.saveBootstrap(bootstrap, for: peerHost)
+        snapshot.peerIssues.removeValue(forKey: envId)
+        emit()
+        onPeerPaired(peerHost)
+      } catch {
+        snapshot.peerIssues[envId] = "Failed to save session for \(label): \(error.localizedDescription)"
+        emit()
+      }
+
+    case .unsupported(let envId, _, let reason):
+      let targetId = envId.isEmpty ? requestedEnvId : envId
+      let explanation: String
+      switch reason {
+      case "link_access":
+        explanation = "Peer link needs full-access to auto-pair; pair it manually instead."
+      case "version":
+        explanation = "Remote server version does not support auto-pairing; pair it manually."
+      case "refused":
+        explanation = "Remote server refused auto-pairing (link may have been revoked there — re-link in T3 Code)."
+      case "unreachable":
+        explanation = "Linked machine is currently unreachable."
+      default:
+        explanation = "Auto-pairing unsupported (\(reason))."
+      }
+      snapshot.peerIssues[targetId] = explanation
+      emit()
+
+    case .failure(let msg):
+      snapshot.peerIssues[requestedEnvId] = msg
+      emit()
+    }
+  }
+
+  private func resolveReachablePeerOrigin(urls: [String], expectedEnvironmentId: String) async -> URL? {
+    for raw in urls {
+      guard let parsed = URL(string: raw) else { continue }
+      let candidate: URL
+      if let validRemote = try? RuntimeDiscovery.validateRemoteOrigin(parsed) {
+        candidate = validRemote
+      } else if RuntimeDiscovery.isValidLoopbackOrigin(parsed) {
+        candidate = parsed
+      } else {
+        continue
+      }
+
+      let endpoint = candidate.appendingPathComponent(".well-known/t3/environment")
+      var req = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+      req.httpMethod = "GET"
+      guard let (data, response) = try? await httpClient.data(for: req),
+        (response as? HTTPURLResponse)?.statusCode == 200,
+        response.url == endpoint,
+        let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        dict["environmentId"] as? String == expectedEnvironmentId
+      else {
+        continue
+      }
+      return candidate
+    }
+    return nil
+  }
+
+  // MARK: - Timers & Watchdog
 
   private func triggerScheduledRenewal(for ws: URLSessionWebSocketTask) {
     guard activeSocket === ws else { return }
@@ -415,6 +578,7 @@ public actor FeedClient {
       }
       guard activeSocket === ws, snapshot.state.isLive else { return }
       await sendRefreshRPC(on: ws, trackUI: false)
+      await sendPeerLinksNamesRPC(on: ws)
     }
   }
 
@@ -490,6 +654,7 @@ public actor FeedClient {
   private func exchangeToken(
     _ old: Session,
     isInitialBootstrap: Bool,
+    requestPeerAutoPairScope: Bool,
     at base: URL
   ) async throws -> Session {
     let endpoint = base.appendingPathComponent("oauth/token")
@@ -511,7 +676,8 @@ public actor FeedClient {
       ("client_label", "UsageBar"),
     ]
     if isInitialBootstrap {
-      fields.append(("scope", "orchestration:read"))
+      let scope = requestPeerAutoPairScope ? "orchestration:read access:write" : "orchestration:read"
+      fields.append(("scope", scope))
     }
 
     let allowed = CharacterSet(
@@ -546,6 +712,13 @@ public actor FeedClient {
       throw FeedLoopError.retryable("Malformed OAuth token response.")
     }
 
+    let grantedScopes: [String]?
+    if let scopeStr = dict["scope"] as? String {
+      grantedScopes = scopeStr.split(separator: " ").map(String.init)
+    } else {
+      grantedScopes = old.scopes
+    }
+
     let next = Session(
       key: old.key,
       keyKind: old.effectiveKeyKind,
@@ -553,7 +726,8 @@ public actor FeedClient {
       expires: requestStart.addingTimeInterval(ttl),
       environmentId: old.environmentId,
       url: old.url,
-      label: old.label
+      label: old.label,
+      scopes: grantedScopes
     )
     try store.saveSession(next, for: host)
     if isInitialBootstrap {

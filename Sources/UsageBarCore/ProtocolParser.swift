@@ -32,6 +32,8 @@ public enum ServerConfigEvent: Sendable, Equatable {
 }
 
 public enum ProtocolParser {
+  // MARK: - Auth Error Classification
+
   public static func classifyOAuthError(statusCode: Int?, body: Data) -> OAuthErrorDisposition {
     let dict = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
     let code = dict?["code"] as? String
@@ -61,6 +63,75 @@ public enum ProtocolParser {
 
     return .retryable("No HTTP response.")
   }
+
+  // MARK: - Peer Links RPC Parsing
+
+  public static func parsePeerLinksNames(exitDict: [String: Any]) -> [PeerLinkSummary]? {
+    guard exitDict["_tag"] as? String == "Success",
+      let value = exitDict["value"] as? [String: Any],
+      let links = value["links"] as? [[String: Any]]
+    else {
+      return nil
+    }
+    return links.compactMap { item -> PeerLinkSummary? in
+      guard let envId = trimmedNonEmpty(item["environmentId"] as? String) else { return nil }
+      let label = trimmedNonEmpty(item["label"] as? String) ?? envId
+      return PeerLinkSummary(environmentId: envId, label: label)
+    }
+  }
+
+  public static func parsePeerPairClientOutcome(exitDict: [String: Any]) -> PeerPairClientOutcome {
+    guard exitDict["_tag"] as? String == "Success" else {
+      let msg = extractRpcFailureMessage(exitDict["cause"]) ?? "Peer pairing request failed."
+      return .failure(msg)
+    }
+    guard let value = exitDict["value"] as? [String: Any],
+      let type = value["type"] as? String
+    else {
+      return .failure("Malformed peerLinks.pairClient response.")
+    }
+
+    let envId = trimmedNonEmpty(value["environmentId"] as? String) ?? ""
+    let label = trimmedNonEmpty(value["label"] as? String) ?? envId
+
+    if type == "credential",
+      !envId.isEmpty,
+      let credential = trimmedNonEmpty(value["credential"] as? String),
+      let urls = value["urls"] as? [String]
+    {
+      return .credential(environmentId: envId, label: label, urls: urls, credential: credential)
+    }
+
+    if type == "unsupported" {
+      let reason = trimmedNonEmpty(value["reason"] as? String) ?? "unsupported"
+      return .unsupported(environmentId: envId, label: label, reason: reason)
+    }
+
+    return .failure("Unexpected peer pairing outcome: \(type)")
+  }
+
+  public static func extractRpcFailureMessage(_ cause: Any?) -> String? {
+    guard let dict = cause as? [String: Any] else { return nil }
+    if let msg = trimmedNonEmpty(dict["message"] as? String) { return msg }
+    if let error = dict["error"] as? [String: Any],
+      let msg = trimmedNonEmpty(error["message"] as? String)
+    {
+      return msg
+    }
+    if let failure = dict["failure"] as? [String: Any],
+      let msg = trimmedNonEmpty(failure["message"] as? String)
+    {
+      return msg
+    }
+    if let failures = dict["failures"] as? [[String: Any]] {
+      for item in failures {
+        if let msg = extractRpcFailureMessage(item) { return msg }
+      }
+    }
+    return nil
+  }
+
+  // MARK: - Server Config Stream Events
 
   public static func parseServerConfigEvent(_ dict: [String: Any]) -> ServerConfigEvent {
     guard let type = dict["type"] as? String else { return .ignored }
@@ -101,6 +172,8 @@ public enum ProtocolParser {
     }
   }
 
+  // MARK: - Applying Check Stamps
+
   public static func applyCheckStamps(
     to snapshot: inout FeedSnapshot,
     providerStamps: [ProviderCheckStamp],
@@ -139,6 +212,8 @@ public enum ProtocolParser {
       }
     }
   }
+
+  // MARK: - Record Parsers
 
   public static func parseProvider(_ dict: [String: Any]) -> ProviderRecord? {
     guard let driver = dict["driver"] as? String, !driver.isEmpty else { return nil }

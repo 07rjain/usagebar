@@ -17,7 +17,7 @@ public enum UsageAggregator {
     var email: String?
     var plan: String?
     var hostLabels: [String]
-    var liveHosts: Set<HostKind>
+    var liveHosts: Set<HostID>
     var sourceLabels: [String]
     var limits: UsageLimits
   }
@@ -28,7 +28,11 @@ public enum UsageAggregator {
     staleThreshold: TimeInterval = defaultStaleThreshold
   ) -> AggregatedUsageState {
     let orderedFeeds = feeds.sorted { lhs, rhs in
-      hostOrder(lhs.host) < hostOrder(rhs.host)
+      if lhs.host.isLocal != rhs.host.isLocal { return lhs.host.isLocal }
+      if lhs.label != rhs.label {
+        return lhs.label.localizedCaseInsensitiveCompare(rhs.label) == .orderedAscending
+      }
+      return lhs.host < rhs.host
     }
 
     var workspacesByBaseKey = [String: Set<String>]()
@@ -82,7 +86,7 @@ public enum UsageAggregator {
       displayName: String?,
       email: String?,
       plan: String?,
-      host: HostKind,
+      host: HostID,
       hostLabel: String,
       hostIsLive: Bool,
       sourceLabel: String?,
@@ -224,7 +228,15 @@ public enum UsageAggregator {
     }
 
     let workingKeys = Set(merged.keys)
+    let connectedEnvIds = Set(orderedFeeds.compactMap(\.environmentId))
+
     for feed in orderedFeeds {
+      for (envId, issue) in feed.peerIssues.sorted(by: { $0.key < $1.key }) {
+        guard !connectedEnvIds.contains(envId) else { continue }
+        let peerName = feed.discoveredPeers.first(where: { $0.environmentId == envId })?.label ?? envId
+        addNotice(id: "peer:\(envId)", title: peerName, message: issue, hostLabel: feed.label)
+      }
+
       for source in feed.sources {
         let scopeKey = sourceScopeKey(host: feed.host, source: source)
         if let err = source.error {
@@ -281,15 +293,7 @@ public enum UsageAggregator {
 
     let accounts: [AggregatedAccount] = insertionOrder.compactMap { key in
       guard let entry = merged[key] else { return nil }
-      let sortedWindows = entry.limits.windows.sorted { lhs, rhs in
-        if lhs.kind.sortRank != rhs.kind.sortRank {
-          return lhs.kind.sortRank < rhs.kind.sortRank
-        }
-        if let lm = lhs.windowDurationMins, let rm = rhs.windowDurationMins, lm != rm {
-          return lm < rm
-        }
-        return lhs.label.localizedCaseInsensitiveCompare(rhs.label) == .orderedAscending
-      }
+      let cleanedWindows = normalizeWindows(for: entry.driver, windows: entry.limits.windows)
       let checkedAt = entry.limits.checkedAt
       let ageStale =
         checkedAt == .distantPast
@@ -315,7 +319,7 @@ public enum UsageAggregator {
         plan: entry.plan,
         hostLabels: entry.hostLabels,
         sourceLabels: entry.sourceLabels,
-        limits: sortedWindows,
+        limits: cleanedWindows,
         updatedAt: checkedAt,
         isStale: allHostsOffline || ageStale
       )
@@ -340,10 +344,23 @@ public enum UsageAggregator {
     return AggregatedUsageState(accounts: accounts, notices: notices, peakUsedPercent: peak)
   }
 
-  private static func hostOrder(_ host: HostKind) -> Int {
-    switch host {
-    case .local: return 0
-    case .remote: return 1
+  private static func normalizeWindows(for driver: String, windows: [UsageWindow]) -> [UsageWindow] {
+    var result = windows
+    if driver == "cursor" {
+      let hasAuto = result.contains(where: { $0.id == "autoPercentUsed" })
+      let hasApi = result.contains(where: { $0.id == "apiPercentUsed" })
+      if hasAuto && hasApi {
+        result.removeAll(where: { $0.id == "totalPercentUsed" })
+      }
+    }
+    return result.sorted { lhs, rhs in
+      if lhs.kind.sortRank != rhs.kind.sortRank {
+        return lhs.kind.sortRank < rhs.kind.sortRank
+      }
+      if let lm = lhs.windowDurationMins, let rm = rhs.windowDurationMins, lm != rm {
+        return lm < rm
+      }
+      return lhs.label.localizedCaseInsensitiveCompare(rhs.label) == .orderedAscending
     }
   }
 
@@ -357,7 +374,7 @@ public enum UsageAggregator {
     return nil
   }
 
-  public static func sourceScopeKey(host: HostKind, source: UsageLimitSourceRecord) -> String {
+  public static func sourceScopeKey(host: HostID, source: UsageLimitSourceRecord) -> String {
     if let endpoint = normalizedNonEmpty(source.endpoint), !isLoopbackEndpoint(endpoint) {
       return endpoint
     }

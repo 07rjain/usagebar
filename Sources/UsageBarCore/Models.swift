@@ -1,21 +1,58 @@
 import Foundation
 
-// MARK: - Host & Feed State
+// MARK: - Host Identifier & Feed State
 
-public enum HostKind: String, Codable, Sendable, CaseIterable, Hashable {
-  case local
-  case remote
+public struct HostID: RawRepresentable, Codable, Sendable, Hashable, Comparable, Identifiable {
+  public let rawValue: String
 
-  public var displayName: String {
-    switch self {
-    case .local: return "Mac"
-    case .remote: return "Remote"
-    }
+  public var id: String { rawValue }
+
+  public static let local = HostID(rawValue: "local")
+  public static let remote = HostID(rawValue: "remote")
+
+  public init(rawValue: String) {
+    let cleaned = rawValue
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .replacingOccurrences(of: "/", with: "-")
+      .replacingOccurrences(of: "..", with: "-")
+    self.rawValue = cleaned.isEmpty ? "remote" : cleaned
   }
 
-  public var isRemote: Bool {
-    self == .remote
+  public static func peer(environmentId: String) -> HostID {
+    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+    let safe = environmentId.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
+    return HostID(rawValue: "peer-\(String(safe))")
   }
+
+  public var isLocal: Bool { rawValue == "local" }
+  public var isRemote: Bool { !isLocal }
+
+  public var defaultDisplayName: String {
+    isLocal ? "Mac" : "Remote"
+  }
+
+  public static func < (lhs: HostID, rhs: HostID) -> Bool {
+    if lhs.isLocal != rhs.isLocal { return lhs.isLocal }
+    return lhs.rawValue < rhs.rawValue
+  }
+}
+
+public struct PeerLinkSummary: Codable, Sendable, Equatable, Hashable, Identifiable {
+  public let environmentId: String
+  public let label: String
+
+  public var id: String { environmentId }
+
+  public init(environmentId: String, label: String) {
+    self.environmentId = environmentId
+    self.label = label
+  }
+}
+
+public enum PeerPairClientOutcome: Sendable, Equatable {
+  case credential(environmentId: String, label: String, urls: [String], credential: String)
+  case unsupported(environmentId: String, label: String, reason: String)
+  case failure(String)
 }
 
 public enum FeedConnectionState: Equatable, Sendable {
@@ -51,33 +88,45 @@ public enum FeedConnectionState: Equatable, Sendable {
 }
 
 public struct FeedSnapshot: Sendable, Equatable {
-  public var host: HostKind
+  public var host: HostID
   public var label: String
+  public var environmentId: String?
   public var state: FeedConnectionState
   public var providers: [ProviderRecord]
   public var sources: [UsageLimitSourceRecord]
   public var lastMessageAt: Date?
   public var lastRefreshError: String?
   public var isRefreshing: Bool
+  public var discoveredPeers: [PeerLinkSummary]
+  public var canAutoPairPeers: Bool
+  public var peerIssues: [String: String]
 
   public init(
-    host: HostKind,
+    host: HostID,
     label: String? = nil,
+    environmentId: String? = nil,
     state: FeedConnectionState = .connecting,
     providers: [ProviderRecord] = [],
     sources: [UsageLimitSourceRecord] = [],
     lastMessageAt: Date? = nil,
     lastRefreshError: String? = nil,
-    isRefreshing: Bool = false
+    isRefreshing: Bool = false,
+    discoveredPeers: [PeerLinkSummary] = [],
+    canAutoPairPeers: Bool = false,
+    peerIssues: [String: String] = [:]
   ) {
     self.host = host
-    self.label = label ?? host.displayName
+    self.label = label ?? host.defaultDisplayName
+    self.environmentId = environmentId
     self.state = state
     self.providers = providers
     self.sources = sources
     self.lastMessageAt = lastMessageAt
     self.lastRefreshError = lastRefreshError
     self.isRefreshing = isRefreshing
+    self.discoveredPeers = discoveredPeers
+    self.canAutoPairPeers = canAutoPairPeers
+    self.peerIssues = peerIssues
   }
 }
 
@@ -96,9 +145,14 @@ public struct Session: Codable, Sendable, Equatable {
   public let environmentId: String
   public let url: URL?
   public let label: String?
+  public let scopes: [String]?
 
   public var effectiveKeyKind: KeyStorageKind {
     keyKind ?? .raw
+  }
+
+  public var hasPeerAutoPairScope: Bool {
+    scopes?.contains("access:write") == true
   }
 
   public init(
@@ -108,7 +162,8 @@ public struct Session: Codable, Sendable, Equatable {
     expires: Date,
     environmentId: String,
     url: URL?,
-    label: String? = nil
+    label: String? = nil,
+    scopes: [String]? = nil
   ) {
     self.key = key
     self.keyKind = keyKind
@@ -117,6 +172,7 @@ public struct Session: Codable, Sendable, Equatable {
     self.environmentId = environmentId
     self.url = url
     self.label = label
+    self.scopes = scopes
   }
 }
 
@@ -125,12 +181,20 @@ public struct BootstrapCredential: Codable, Sendable, Equatable {
   public let environmentId: String
   public let url: URL?
   public let label: String?
+  public let allowPeerAutoPair: Bool?
 
-  public init(credential: String, environmentId: String, url: URL? = nil, label: String? = nil) {
+  public init(
+    credential: String,
+    environmentId: String,
+    url: URL? = nil,
+    label: String? = nil,
+    allowPeerAutoPair: Bool? = nil
+  ) {
     self.credential = credential
     self.environmentId = environmentId
     self.url = url
     self.label = label
+    self.allowPeerAutoPair = allowPeerAutoPair
   }
 }
 
@@ -413,16 +477,18 @@ public enum DriverNames {
     "codex": "Codex",
     "claudeAgent": "Claude",
     "claude": "Claude",
+    "cursor": "Cursor",
+    "grok": "Grok Build",
     "grokBuild": "Grok Build",
     "grokBuildLegacy": "Grok Build (legacy ACP)",
     "fx": "fx",
     "kiro": "Kiro",
+    "muse": "Muse Code",
     "museCode": "Muse Code",
     "acpRegistry": "ACP Registry",
     "pi": "Pi",
     "opencode": "OpenCode",
     "gemini": "Gemini",
-    "cursor": "Cursor",
   ]
 
   public static func displayName(for driver: String) -> String {

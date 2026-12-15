@@ -58,6 +58,26 @@ enum SessionStoreAndDiscoveryTests {
     store.quarantineSession(for: .remote)
     try expect(!FileManager.default.fileExists(atPath: store.sessionURL(for: .remote).path))
     try expect(FileManager.default.fileExists(atPath: store.revokedSessionURL(for: .remote).path))
+
+    // Multi-host dynamic discovery and lookup by environmentId
+    let peerA = HostID.peer(environmentId: "env-alpha")
+    let peerB = HostID.peer(environmentId: "env-beta")
+    try store.saveBootstrap(
+      BootstrapCredential(credential: "tok-a", environmentId: "env-alpha", url: URL(string: "https://a.example.com")),
+      for: peerA
+    )
+    try store.saveBootstrap(
+      BootstrapCredential(credential: "tok-b", environmentId: "env-beta", url: URL(string: "https://b.example.com")),
+      for: peerB
+    )
+    let configured = store.listConfiguredHosts()
+    try expectEqual(configured.first, .local)
+    try expect(configured.contains(peerA))
+    try expect(configured.contains(peerB))
+    try expectEqual(store.configuredHost(forEnvironmentId: "env-alpha"), peerA)
+
+    store.forgetHost(peerB)
+    try expect(!store.listConfiguredHosts().contains(peerB))
   }
 
   static func localRuntimeDiscoveryOriginAndPidValidation() throws {

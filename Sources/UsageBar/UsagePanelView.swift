@@ -5,7 +5,7 @@ import UsageBarCore
 struct UsagePanelView: View {
   @ObservedObject var store: FeedStore
   @State private var showingPairSheet = false
-  @State private var pairHost: HostKind = .local
+  @State private var pairIsRemote = false
 
   var body: some View {
     let state = store.aggregated
@@ -14,7 +14,7 @@ struct UsagePanelView: View {
       Divider()
 
       if showingPairSheet {
-        PairHostView(store: store, selectedHost: $pairHost) {
+        PairHostView(store: store, isRemote: $pairIsRemote) {
           showingPairSheet = false
         }
       } else {
@@ -24,18 +24,21 @@ struct UsagePanelView: View {
       Divider()
       footerBar
     }
-    .frame(width: 360)
-    .frame(minHeight: 240, idealHeight: idealHeight(for: state), maxHeight: 580)
+    .frame(width: 368)
+    .frame(minHeight: 240, idealHeight: idealHeight(for: state), maxHeight: 590)
   }
 
   private func idealHeight(for state: AggregatedUsageState) -> CGFloat {
-    if showingPairSheet { return 370 }
-    if state.accounts.isEmpty && state.notices.isEmpty { return 270 }
+    if showingPairSheet { return 400 }
+    if state.accounts.isEmpty && state.notices.isEmpty && store.unpairedDiscoveredPeers.isEmpty {
+      return 270
+    }
     let accountHeight = state.accounts.reduce(CGFloat(0)) { acc, item in
       acc + 52 + CGFloat(item.limits.count) * 44
     }
     let noticeHeight = CGFloat(state.notices.count) * 58
-    return min(580, max(280, 115 + accountHeight + noticeHeight))
+    let bannerHeight: CGFloat = store.unpairedDiscoveredPeers.isEmpty ? 0 : 72
+    return min(590, max(280, 118 + accountHeight + noticeHeight + bannerHeight))
   }
 
   // MARK: - Header
@@ -45,15 +48,16 @@ struct UsagePanelView: View {
       VStack(alignment: .leading, spacing: 5) {
         Text("UsageBar")
           .font(.system(size: 16, weight: .semibold))
-        HStack(spacing: 10) {
-          hostBadge(store.localSnapshot)
-          if store.hasRemote {
-            hostBadge(store.remoteSnapshot)
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 10) {
+            ForEach(store.activeSnapshots, id: \.host) { snap in
+              hostBadge(snap)
+            }
           }
         }
       }
 
-      Spacer()
+      Spacer(minLength: 4)
 
       Button {
         store.refreshAll()
@@ -70,7 +74,7 @@ struct UsagePanelView: View {
       .buttonStyle(.borderless)
       .disabled(store.isRefreshing)
       .keyboardShortcut("r", modifiers: .command)
-      .help("Refresh limits (⌘R)")
+      .help("Refresh limits & sync linked machines (⌘R)")
       .accessibilityLabel("Refresh limits")
 
       Menu {
@@ -83,13 +87,25 @@ struct UsagePanelView: View {
           )
         )
         Divider()
+        Button("Sync Linked Machines") {
+          store.syncLinkedPeers()
+        }
         Button("Pair Local Mac…") {
-          pairHost = .local
+          pairIsRemote = false
           showingPairSheet = true
         }
-        Button("Pair Remote Host…") {
-          pairHost = .remote
+        Button("Add Remote Host…") {
+          pairIsRemote = true
           showingPairSheet = true
+        }
+        if !store.remoteHosts.isEmpty {
+          Menu("Remove Host") {
+            ForEach(store.remoteHosts, id: \.host) { snap in
+              Button(snap.label) {
+                store.forgetHost(snap.host)
+              }
+            }
+          }
         }
         Divider()
         Button("Quit UsageBar") {
@@ -147,6 +163,10 @@ struct UsagePanelView: View {
           pairRequiredBanner
         }
 
+        if !store.unpairedDiscoveredPeers.isEmpty && !store.anyHostCanAutoPairPeers {
+          discoveredPeersBanner(store.unpairedDiscoveredPeers)
+        }
+
         if state.accounts.isEmpty && state.notices.isEmpty {
           emptyStateView
         } else {
@@ -164,6 +184,31 @@ struct UsagePanelView: View {
       .padding(12)
     }
     .frame(maxHeight: .infinity)
+  }
+
+  private func discoveredPeersBanner(_ peers: [PeerLinkSummary]) -> some View {
+    let names = peers.map(\.label).joined(separator: ", ")
+    return HStack(alignment: .top, spacing: 8) {
+      Image(systemName: "network")
+        .foregroundStyle(.blue)
+        .padding(.top, 2)
+      VStack(alignment: .leading, spacing: 2) {
+        Text("Found \(peers.count) linked \(peers.count == 1 ? "machine" : "machines")")
+          .font(.caption.weight(.semibold))
+        Text("\(names) — re-pair Mac once with Auto-pair enabled to connect all linked machines automatically.")
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer(minLength: 4)
+      Button("Enable") {
+        pairIsRemote = false
+        showingPairSheet = true
+      }
+      .controlSize(.small)
+    }
+    .padding(10)
+    .background(Color.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
   }
 
   private var pairRequiredBanner: some View {
@@ -187,7 +232,7 @@ struct UsagePanelView: View {
       }
       Spacer()
       Button("Pair") {
-        pairHost = hostsNeedingPair.first?.host ?? .local
+        pairIsRemote = hostsNeedingPair.first?.host.isRemote ?? false
         showingPairSheet = true
       }
       .controlSize(.small)
@@ -201,12 +246,17 @@ struct UsagePanelView: View {
       Image(systemName: "gauge.with.dots.needle.33percent")
         .font(.title2)
         .foregroundStyle(.secondary)
-      Text(store.anyPairRequired ? "Pair a local or remote host to start" : (store.allOffline ? "No connected servers" : "Waiting for usage limits…"))
-        .font(.subheadline)
-        .foregroundStyle(.secondary)
+      Text(
+        store.anyPairRequired
+          ? "Pair your Mac once to monitor all linked machines"
+          : (store.allOffline ? "No connected servers" : "Waiting for usage limits…")
+      )
+      .font(.subheadline)
+      .foregroundStyle(.secondary)
+      .multilineTextAlignment(.center)
       if store.anyPairRequired {
         Button("Pair Host…") {
-          pairHost = .local
+          pairIsRemote = false
           showingPairSheet = true
         }
         .buttonStyle(.borderedProminent)
@@ -410,17 +460,18 @@ struct UsagePanelView: View {
 
 private struct PairHostView: View {
   @ObservedObject var store: FeedStore
-  @Binding var selectedHost: HostKind
+  @Binding var isRemote: Bool
   let onDone: () -> Void
 
   @State private var remoteURL = ""
   @State private var hostLabel = ""
   @State private var credential = ""
+  @State private var allowPeerAutoPair = true
   @State private var errorMessage: String?
   @State private var isSubmitting = false
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 11) {
+    VStack(alignment: .leading, spacing: 10) {
       HStack {
         Text("Pair Host")
           .font(.headline)
@@ -429,13 +480,13 @@ private struct PairHostView: View {
           .buttonStyle(.borderless)
       }
 
-      Picker("Host", selection: $selectedHost) {
-        Text("Mac (Local)").tag(HostKind.local)
-        Text("Remote (HTTPS)").tag(HostKind.remote)
+      Picker("Host", selection: $isRemote) {
+        Text("Mac (Local)").tag(false)
+        Text("Remote (HTTPS)").tag(true)
       }
       .pickerStyle(.segmented)
 
-      if selectedHost.isRemote {
+      if isRemote {
         VStack(alignment: .leading, spacing: 4) {
           Text("Remote HTTPS Origin")
             .font(.caption)
@@ -458,10 +509,23 @@ private struct PairHostView: View {
           .foregroundStyle(.secondary)
         SecureField("Paste token or pairing URL", text: $credential)
           .textFieldStyle(.roundedBorder)
-        Text("Requests read-only orchestration:read access with a Secure Enclave DPoP key.")
+      }
+
+      Toggle(isOn: $allowPeerAutoPair) {
+        VStack(alignment: .leading, spacing: 1) {
+          Text("Auto-pair linked machines")
+            .font(.caption.weight(.medium))
+          Text(
+            allowPeerAutoPair
+              ? "Discovers all machines linked to this host and mints read-only Secure Enclave sessions for each."
+              : "Strictly read-only (orchestration:read) on this host only."
+          )
           .font(.caption2)
           .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+        }
       }
+      .toggleStyle(.checkbox)
 
       if let errorMessage {
         Text(errorMessage)
@@ -495,10 +559,11 @@ private struct PairHostView: View {
     Task {
       do {
         try await store.pairHost(
-          host: selectedHost,
+          isRemote: isRemote,
           credential: extractedToken,
-          remoteURLString: selectedHost.isRemote ? urlToUse : nil,
-          customLabel: selectedHost.isRemote ? hostLabel : nil
+          remoteURLString: isRemote ? urlToUse : nil,
+          customLabel: isRemote ? hostLabel : nil,
+          allowPeerAutoPair: allowPeerAutoPair
         )
         await MainActor.run {
           isSubmitting = false

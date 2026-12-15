@@ -7,28 +7,36 @@ import UsageBarCore
 public final class FeedStore: ObservableObject {
   public let store: SessionStore
 
-  @Published public private(set) var localSnapshot = FeedSnapshot(host: .local, state: .connecting)
-  @Published public private(set) var remoteSnapshot = FeedSnapshot(host: .remote, state: .connecting)
-  @Published public private(set) var hasRemote: Bool
+  @Published public private(set) var snapshots: [HostID: FeedSnapshot] = [
+    .local: FeedSnapshot(host: .local, state: .connecting)
+  ]
   @Published public private(set) var now = Date()
   @Published public var showFullEmails: Bool {
     didSet { UserDefaults.standard.set(showFullEmails, forKey: "showFullEmails") }
   }
   @Published public var launchAtLogin: Bool = false
 
-  private var localClient: FeedClient?
-  private var remoteClient: FeedClient?
+  private var clients: [HostID: FeedClient] = [:]
   private var clockTimer: Task<Void, Never>?
 
   public init(store: SessionStore = SessionStore()) {
     self.store = store
-    self.hasRemote = store.hasConfiguration(for: .remote)
     self.showFullEmails = UserDefaults.standard.bool(forKey: "showFullEmails")
     self.launchAtLogin = SMAppService.mainApp.status == .enabled
   }
 
   public var activeSnapshots: [FeedSnapshot] {
-    hasRemote ? [localSnapshot, remoteSnapshot] : [localSnapshot]
+    snapshots.values.sorted { lhs, rhs in
+      if lhs.host.isLocal != rhs.host.isLocal { return lhs.host.isLocal }
+      if lhs.label != rhs.label {
+        return lhs.label.localizedCaseInsensitiveCompare(rhs.label) == .orderedAscending
+      }
+      return lhs.host < rhs.host
+    }
+  }
+
+  public var remoteHosts: [FeedSnapshot] {
+    activeSnapshots.filter { $0.host.isRemote }
   }
 
   public var aggregated: AggregatedUsageState {
@@ -36,7 +44,7 @@ public final class FeedStore: ObservableObject {
   }
 
   public var isRefreshing: Bool {
-    localSnapshot.isRefreshing || (hasRemote && remoteSnapshot.isRefreshing)
+    activeSnapshots.contains { $0.isRefreshing }
   }
 
   public var anyPairRequired: Bool {
@@ -50,19 +58,29 @@ public final class FeedStore: ObservableObject {
     activeSnapshots.allSatisfy { !$0.state.isLive && $0.state != .connecting }
   }
 
-  public func start() {
-    if localClient == nil {
-      let client = FeedClient(host: .local, store: store) { [weak self] snap in
-        Task { @MainActor [weak self] in
-          self?.localSnapshot = snap
-          self?.now = Date()
+  /// Linked machines reported by `peerLinks.names` that are not yet paired on this Mac.
+  public var unpairedDiscoveredPeers: [PeerLinkSummary] {
+    let knownEnvIds = Set(activeSnapshots.compactMap(\.environmentId))
+    var seen = Set<String>()
+    var result = [PeerLinkSummary]()
+    for snap in activeSnapshots {
+      for peer in snap.discoveredPeers {
+        if knownEnvIds.contains(peer.environmentId) { continue }
+        if store.configuredHost(forEnvironmentId: peer.environmentId) != nil { continue }
+        if seen.insert(peer.environmentId).inserted {
+          result.append(peer)
         }
       }
-      localClient = client
-      Task { await client.start() }
     }
+    return result
+  }
 
-    ensureRemoteClientIfConfigured()
+  public var anyHostCanAutoPairPeers: Bool {
+    activeSnapshots.contains { $0.canAutoPairPeers }
+  }
+
+  public func start() {
+    ensureClientsForConfiguredHosts()
 
     if clockTimer == nil {
       clockTimer = Task { [weak self] in
@@ -74,62 +92,88 @@ public final class FeedStore: ObservableObject {
     }
   }
 
-  public func ensureRemoteClientIfConfigured() {
-    let configured = store.hasConfiguration(for: .remote)
-    hasRemote = configured
-    if configured && remoteClient == nil {
-      let client = FeedClient(host: .remote, store: store) { [weak self] snap in
+  public func ensureClientsForConfiguredHosts() {
+    for host in store.listConfiguredHosts() {
+      ensureClient(for: host)
+    }
+  }
+
+  private func ensureClient(for host: HostID) {
+    if snapshots[host] == nil {
+      snapshots[host] = FeedSnapshot(host: host, state: .connecting)
+    }
+    guard clients[host] == nil else { return }
+    let client = FeedClient(
+      host: host,
+      store: store,
+      onUpdate: { [weak self] snap in
         Task { @MainActor [weak self] in
-          self?.remoteSnapshot = snap
-          self?.now = Date()
+          guard let self, self.clients[host] != nil else { return }
+          self.snapshots[host] = snap
+          self.now = Date()
+        }
+      },
+      onPeerPaired: { [weak self] peerHost in
+        Task { @MainActor [weak self] in
+          self?.ensureClient(for: peerHost)
+          if let peerClient = self?.clients[peerHost] {
+            await peerClient.wake()
+          }
         }
       }
-      remoteClient = client
-      Task { await client.start() }
-    }
+    )
+    clients[host] = client
+    Task { await client.start() }
   }
 
   public func refreshAll() {
     now = Date()
-    ensureRemoteClientIfConfigured()
-    if let localClient {
-      Task { await localClient.refresh() }
+    ensureClientsForConfiguredHosts()
+    for client in clients.values {
+      Task { await client.refresh() }
     }
-    if hasRemote, let remoteClient {
-      Task { await remoteClient.refresh() }
+  }
+
+  public func syncLinkedPeers() {
+    now = Date()
+    ensureClientsForConfiguredHosts()
+    for client in clients.values {
+      Task { await client.syncLinkedPeers() }
     }
+  }
+
+  public func forgetHost(_ host: HostID) {
+    guard host.isRemote else { return }
+    if let client = clients.removeValue(forKey: host) {
+      Task { await client.stop() }
+    }
+    snapshots.removeValue(forKey: host)
+    store.forgetHost(host)
+    now = Date()
   }
 
   public func popoverOpened() {
     now = Date()
     launchAtLogin = SMAppService.mainApp.status == .enabled
-    ensureRemoteClientIfConfigured()
+    ensureClientsForConfiguredHosts()
 
     let refreshThreshold: TimeInterval = 60
-    if localSnapshot.state.isLive,
-      let last = localSnapshot.lastMessageAt,
-      now.timeIntervalSince(last) > refreshThreshold,
-      let localClient
-    {
-      Task { await localClient.refresh() }
-    }
-    if hasRemote, remoteSnapshot.state.isLive,
-      let last = remoteSnapshot.lastMessageAt,
-      now.timeIntervalSince(last) > refreshThreshold,
-      let remoteClient
-    {
-      Task { await remoteClient.refresh() }
+    for (host, snap) in snapshots {
+      if snap.state.isLive,
+        let last = snap.lastMessageAt,
+        now.timeIntervalSince(last) > refreshThreshold,
+        let client = clients[host]
+      {
+        Task { await client.refresh() }
+      }
     }
   }
 
   public func handleSystemWake() {
     now = Date()
-    ensureRemoteClientIfConfigured()
-    if let localClient {
-      Task { await localClient.wake() }
-    }
-    if hasRemote, let remoteClient {
-      Task { await remoteClient.wake() }
+    ensureClientsForConfiguredHosts()
+    for client in clients.values {
+      Task { await client.wake() }
     }
   }
 
@@ -147,10 +191,11 @@ public final class FeedStore: ObservableObject {
   }
 
   public func pairHost(
-    host: HostKind,
+    isRemote: Bool,
     credential: String,
     remoteURLString: String?,
-    customLabel: String? = nil
+    customLabel: String? = nil,
+    allowPeerAutoPair: Bool = true
   ) async throws {
     let trimmedCred = credential.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedCred.isEmpty else {
@@ -163,7 +208,7 @@ public final class FeedStore: ObservableObject {
 
     let baseURL: URL
     let storedURL: URL?
-    if host.isRemote {
+    if isRemote {
       guard let rawURL = remoteURLString?.trimmingCharacters(in: .whitespacesAndNewlines),
         let parsed = URL(string: rawURL)
       else {
@@ -193,22 +238,36 @@ public final class FeedStore: ObservableObject {
       throw OriginDiscoveryError.unexpectedResponse(status)
     }
 
-    let cleanLabel = customLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let serverLabel = (dict["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanCustom = customLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let finalLabel: String?
+    if let cleanCustom, !cleanCustom.isEmpty {
+      finalLabel = cleanCustom
+    } else if let serverLabel, !serverLabel.isEmpty {
+      finalLabel = serverLabel
+    } else {
+      finalLabel = nil
+    }
+
+    let targetHost: HostID
+    if isRemote {
+      targetHost = store.configuredHost(forEnvironmentId: envId) ?? HostID.peer(environmentId: envId)
+    } else {
+      targetHost = .local
+    }
+
     let bootstrap = BootstrapCredential(
       credential: trimmedCred,
       environmentId: envId,
       url: storedURL,
-      label: cleanLabel?.isEmpty == true ? nil : cleanLabel
+      label: finalLabel,
+      allowPeerAutoPair: allowPeerAutoPair
     )
-    try store.saveBootstrap(bootstrap, for: host)
+    try store.saveBootstrap(bootstrap, for: targetHost)
 
-    if host == .remote {
-      ensureRemoteClientIfConfigured()
-      if let remoteClient {
-        await remoteClient.wake()
-      }
-    } else if let localClient {
-      await localClient.wake()
+    ensureClient(for: targetHost)
+    if let client = clients[targetHost] {
+      await client.wake()
     }
   }
 }

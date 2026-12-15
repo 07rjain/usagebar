@@ -377,4 +377,124 @@ enum ProtocolAndAggregatorTests {
       throw TestFailure.failed("HTTP 503 must be retryable")
     }
   }
+
+  static func peerLinksRpcParsing() throws {
+    let namesExit: [String: Any] = [
+      "_tag": "Success",
+      "value": [
+        "links": [
+          ["environmentId": "env-ubuntu-1", "label": "ubuntu-1"],
+          ["environmentId": "env-gpu-2", "label": "gpu-box"],
+        ]
+      ],
+    ]
+    let peers = try unwrap(ProtocolParser.parsePeerLinksNames(exitDict: namesExit))
+    try expectEqual(peers.count, 2)
+    try expectEqual(peers[0].environmentId, "env-ubuntu-1")
+    try expectEqual(peers[1].label, "gpu-box")
+
+    let pairCredExit: [String: Any] = [
+      "_tag": "Success",
+      "value": [
+        "type": "credential",
+        "environmentId": "env-ubuntu-1",
+        "label": "ubuntu-1",
+        "urls": ["https://ubuntu.example.com"],
+        "credential": "one-time-secret",
+        "expiresAt": "2026-12-16T05:00:00Z",
+      ],
+    ]
+    let outcome = ProtocolParser.parsePeerPairClientOutcome(exitDict: pairCredExit)
+    try expectEqual(
+      outcome,
+      .credential(
+        environmentId: "env-ubuntu-1",
+        label: "ubuntu-1",
+        urls: ["https://ubuntu.example.com"],
+        credential: "one-time-secret"
+      )
+    )
+
+    let unsupportedExit: [String: Any] = [
+      "_tag": "Success",
+      "value": [
+        "type": "unsupported",
+        "environmentId": "env-gpu-2",
+        "label": "gpu-box",
+        "urls": [],
+        "reason": "refused",
+      ],
+    ]
+    try expectEqual(
+      ProtocolParser.parsePeerPairClientOutcome(exitDict: unsupportedExit),
+      .unsupported(environmentId: "env-gpu-2", label: "gpu-box", reason: "refused")
+    )
+  }
+
+  static func cursorWindowCleanupAndMultiHostAggregation() throws {
+    let now = Date(timeIntervalSince1970: 1_700_005_000)
+    let feeds = [
+      FeedSnapshot(
+        host: .local,
+        label: "Mac",
+        state: .live,
+        providers: [
+          ProviderRecord(
+            instanceId: "cursor",
+            driver: "cursor",
+            enabled: true,
+            email: "dev@example.com",
+            usageLimits: UsageLimits(
+              checkedAt: now,
+              windows: [
+                UsageWindow(id: "totalPercentUsed", kind: .monthly, label: "Overall", usedPercent: 50),
+                UsageWindow(id: "autoPercentUsed", kind: .monthly, label: "Cursor Models", usedPercent: 40),
+                UsageWindow(id: "apiPercentUsed", kind: .monthly, label: "Other Models", usedPercent: 60),
+              ]
+            )
+          )
+        ]
+      ),
+      FeedSnapshot(
+        host: HostID.peer(environmentId: "env-2"),
+        label: "Ubuntu-2",
+        state: .live,
+        providers: [
+          ProviderRecord(
+            instanceId: "claude-2",
+            driver: "claudeAgent",
+            enabled: true,
+            email: "dev@example.com",
+            usageLimits: UsageLimits(
+              checkedAt: now,
+              windows: [UsageWindow(id: "5h", kind: .session, label: "5h", usedPercent: 15)]
+            )
+          )
+        ]
+      ),
+      FeedSnapshot(
+        host: HostID.peer(environmentId: "env-3"),
+        label: "Ubuntu-3",
+        state: .live,
+        providers: [
+          ProviderRecord(
+            instanceId: "codex-3",
+            driver: "codex",
+            enabled: true,
+            email: "dev@example.com",
+            usageLimits: UsageLimits(
+              checkedAt: now,
+              windows: [UsageWindow(id: "5h", kind: .session, label: "5h", usedPercent: 70)]
+            )
+          )
+        ]
+      ),
+    ]
+
+    let agg = UsageAggregator.aggregate(feeds: feeds, now: now)
+    try expectEqual(agg.accounts.count, 3)
+    let cursor = try unwrap(agg.accounts.first { $0.driver == "cursor" })
+    try expectEqual(cursor.limits.count, 2, "Redundant totalPercentUsed should be omitted when auto+api exist")
+    try expectEqual(agg.peakUsedPercent, 70)
+  }
 }

@@ -114,7 +114,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       button.imagePosition = .imageOnly
     }
 
-    var lines = ["UsageBar"]
+    var lines = ["UsageBar v\(feedStore.appVersion)"]
+    if let update = feedStore.availableUpdate {
+      lines.append("Update available: \(update.tagName)")
+    }
     for snap in feedStore.activeSnapshots {
       lines.append("\(snap.label): \(snap.state.shortLabel)")
     }

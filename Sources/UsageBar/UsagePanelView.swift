@@ -30,14 +30,18 @@ struct UsagePanelView: View {
 
   private func idealHeight(for state: AggregatedUsageState) -> CGFloat {
     if showingPairSheet { return 400 }
-    if state.accounts.isEmpty && state.notices.isEmpty && store.unpairedDiscoveredPeers.isEmpty {
+    if state.accounts.isEmpty && state.notices.isEmpty && store.unpairedDiscoveredPeers.isEmpty
+      && store.availableUpdate == nil
+    {
       return 270
     }
     let accountHeight = state.accounts.reduce(CGFloat(0)) { acc, item in
       acc + 52 + CGFloat(item.limits.count) * 44
     }
     let noticeHeight = CGFloat(state.notices.count) * 58
-    let bannerHeight: CGFloat = store.unpairedDiscoveredPeers.isEmpty ? 0 : 72
+    let bannerHeight: CGFloat =
+      (store.unpairedDiscoveredPeers.isEmpty ? 0 : 72)
+      + (store.availableUpdate == nil ? 0 : 66)
     return min(590, max(280, 118 + accountHeight + noticeHeight + bannerHeight))
   }
 
@@ -108,6 +112,18 @@ struct UsagePanelView: View {
           }
         }
         Divider()
+        if let update = store.availableUpdate {
+          Button("Update to \(update.tagName)…") {
+            store.installAvailableUpdate()
+          }
+          .disabled(store.isInstallingUpdate)
+        } else {
+          Button(store.isCheckingUpdates ? "Checking for Updates…" : "Check for Updates…") {
+            Task { await store.checkForUpdates(userInitiated: true) }
+          }
+          .disabled(store.isCheckingUpdates || store.isInstallingUpdate)
+        }
+        Divider()
         Button("Quit UsageBar") {
           NSApp.terminate(nil)
         }
@@ -159,6 +175,12 @@ struct UsagePanelView: View {
   private func contentScroll(state: AggregatedUsageState) -> some View {
     ScrollView {
       VStack(spacing: 10) {
+        if let update = store.availableUpdate {
+          updateAvailableBanner(update)
+        } else if let statusMsg = store.updateStatusMessage {
+          updateStatusBanner(statusMsg)
+        }
+
         if store.anyPairRequired {
           pairRequiredBanner
         }
@@ -184,6 +206,46 @@ struct UsagePanelView: View {
       .padding(12)
     }
     .frame(maxHeight: .infinity)
+  }
+
+  private func updateAvailableBanner(_ release: ReleaseInfo) -> some View {
+    HStack(alignment: .center, spacing: 8) {
+      Image(systemName: "arrow.down.circle.fill")
+        .foregroundStyle(.green)
+      VStack(alignment: .leading, spacing: 2) {
+        Text("Update available: \(release.tagName)")
+          .font(.caption.weight(.semibold))
+        Text(store.updateStatusMessage ?? "Current: v\(store.appVersion) · Verified via SHA-256")
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+          .lineLimit(2)
+      }
+      Spacer(minLength: 4)
+      Button(store.isInstallingUpdate ? "Updating…" : "Update") {
+        store.installAvailableUpdate()
+      }
+      .buttonStyle(.borderedProminent)
+      .controlSize(.small)
+      .disabled(store.isInstallingUpdate)
+    }
+    .padding(10)
+    .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+  }
+
+  private func updateStatusBanner(_ message: String) -> some View {
+    HStack(spacing: 6) {
+      Image(systemName: "info.circle")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+      Text(message)
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(2)
+      Spacer()
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 7)
+    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
   }
 
   private func discoveredPeersBanner(_ peers: [PeerLinkSummary]) -> some View {
@@ -438,8 +500,8 @@ struct UsagePanelView: View {
   // MARK: - Footer
 
   private var footerBar: some View {
-    HStack {
-      Text("Local time")
+    HStack(spacing: 8) {
+      Text("v\(store.appVersion) · Local time")
         .font(.caption)
         .foregroundStyle(.secondary)
       Spacer()

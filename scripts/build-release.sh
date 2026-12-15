@@ -26,6 +26,10 @@ STAGE_APP="$STAGING_DIR/$APP_NAME"
 mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
 cp "$BIN_PATH" "$STAGE_APP/Contents/MacOS/UsageBar"
 cp "$ROOT/Resources/Info.plist" "$STAGE_APP/Contents/Info.plist"
+if [[ "${RELEASE_VERSION:-}" =~ ^v?[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+  CLEAN_VER="${RELEASE_VERSION#v}"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${CLEAN_VER}" "$STAGE_APP/Contents/Info.plist"
+fi
 cp "$STAGING_DIR/AppIcon.icns" "$STAGE_APP/Contents/Resources/AppIcon.icns"
 chmod 755 "$STAGE_APP/Contents/MacOS/UsageBar"
 

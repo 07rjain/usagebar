@@ -54,6 +54,9 @@ struct TestMain {
       ("SessionStore: legacy migration, .pair precedence, multi-host discovery & hardening", SessionStoreAndDiscoveryTests.legacySessionMigrationAndPairPrecedence),
       ("Discovery: server-runtime.json origin, loopback check & PID liveness", SessionStoreAndDiscoveryTests.localRuntimeDiscoveryOriginAndPidValidation),
       ("Discovery: remote HTTPS origin validation", SessionStoreAndDiscoveryTests.remoteOriginValidation),
+      ("Updater: SemVer parsing and comparison", UpdaterTests.semVerParsingAndComparison),
+      ("Updater: GitHub release parsing and host trust check", UpdaterTests.releaseParsingAndSecurityChecks),
+      ("Updater: SHA-256 checksum parsing and verification", UpdaterTests.checksumParsingAndSHA256),
     ]
 
     var passed = 0

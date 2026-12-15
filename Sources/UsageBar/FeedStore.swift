@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import ServiceManagement
 import SwiftUI
@@ -6,6 +7,7 @@ import UsageBarCore
 @MainActor
 public final class FeedStore: ObservableObject {
   public let store: SessionStore
+  public let appVersion: String = ReleaseUpdater.currentAppVersion()
 
   @Published public private(set) var snapshots: [HostID: FeedSnapshot] = [
     .local: FeedSnapshot(host: .local, state: .connecting)
@@ -15,9 +17,15 @@ public final class FeedStore: ObservableObject {
     didSet { UserDefaults.standard.set(showFullEmails, forKey: "showFullEmails") }
   }
   @Published public var launchAtLogin: Bool = false
+  @Published public private(set) var availableUpdate: ReleaseInfo?
+  @Published public private(set) var isCheckingUpdates = false
+  @Published public private(set) var isInstallingUpdate = false
+  @Published public private(set) var updateStatusMessage: String?
 
   private var clients: [HostID: FeedClient] = [:]
   private var clockTimer: Task<Void, Never>?
+  private var updateTimer: Task<Void, Never>?
+  private var lastUpdateCheckAt: Date?
 
   public init(store: SessionStore = SessionStore()) {
     self.store = store
@@ -90,6 +98,96 @@ public final class FeedStore: ObservableObject {
         }
       }
     }
+
+    if updateTimer == nil {
+      updateTimer = Task { [weak self] in
+        try? await Task.sleep(for: .seconds(5))
+        while !Task.isCancelled {
+          await self?.checkForUpdates(userInitiated: false)
+          try? await Task.sleep(for: .seconds(6 * 3600))
+        }
+      }
+    }
+  }
+
+  public func checkForUpdates(userInitiated: Bool) async {
+    guard !isCheckingUpdates && !isInstallingUpdate else { return }
+    if !userInitiated,
+      let last = lastUpdateCheckAt,
+      Date().timeIntervalSince(last) < 3600
+    {
+      return
+    }
+    isCheckingUpdates = true
+    if userInitiated {
+      updateStatusMessage = "Checking for updates…"
+    }
+    defer {
+      isCheckingUpdates = false
+      lastUpdateCheckAt = Date()
+    }
+
+    do {
+      let latest = try await ReleaseUpdater.fetchLatestRelease(currentVersion: appVersion)
+      let current = SemVer(parsing: appVersion) ?? SemVer(major: 0, minor: 0, patch: 0)
+      if latest.version > current {
+        availableUpdate = latest
+        updateStatusMessage = nil
+      } else {
+        availableUpdate = nil
+        if userInitiated {
+          updateStatusMessage = "You're up to date (v\(appVersion))."
+          Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            if self?.updateStatusMessage == "You're up to date (v\(self?.appVersion ?? ""))." {
+              self?.updateStatusMessage = nil
+            }
+          }
+        }
+      }
+    } catch {
+      if userInitiated {
+        updateStatusMessage = "Update check failed: \(error.localizedDescription)"
+      }
+    }
+  }
+
+  public func installAvailableUpdate() {
+    guard let release = availableUpdate, !isInstallingUpdate else { return }
+    isInstallingUpdate = true
+    updateStatusMessage = "Downloading \(release.tagName)…"
+
+    Task { [weak self] in
+      guard let self else { return }
+      do {
+        let (stagingDir, stagedApp) = try await ReleaseUpdater.downloadAndStageUpdate(
+          release: release,
+          currentVersion: self.appVersion
+        )
+        let destination = self.resolvedInstallDestination()
+        self.updateStatusMessage = "Installing \(release.tagName)…"
+        try ReleaseUpdater.scheduleSwapAndRelaunch(
+          stagedApp: stagedApp,
+          stagingDir: stagingDir,
+          destinationApp: destination
+        )
+        NSApp.terminate(nil)
+      } catch {
+        self.isInstallingUpdate = false
+        self.updateStatusMessage = "Update failed: \(error.localizedDescription)"
+      }
+    }
+  }
+
+  private func resolvedInstallDestination() -> URL {
+    let current = Bundle.main.bundleURL
+    if current.pathExtension == "app",
+      FileManager.default.isWritableFile(atPath: current.deletingLastPathComponent().path)
+    {
+      return current
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent("Applications/UsageBar.app", isDirectory: true)
   }
 
   public func ensureClientsForConfiguredHosts() {

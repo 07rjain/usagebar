@@ -2,9 +2,15 @@ import AppKit
 import SwiftUI
 import UsageBarCore
 
+private enum PanelPage: Equatable {
+  case usage
+  case pair
+  case settings
+}
+
 struct UsagePanelView: View {
   @ObservedObject var store: FeedStore
-  @State private var showingPairSheet = false
+  @State private var page: PanelPage = .usage
   @State private var pairIsRemote = false
 
   var body: some View {
@@ -13,36 +19,58 @@ struct UsagePanelView: View {
       headerBar
       Divider()
 
-      if showingPairSheet {
+      switch page {
+      case .pair:
         PairHostView(store: store, isRemote: $pairIsRemote) {
-          showingPairSheet = false
+          page = .usage
         }
-      } else {
+      case .settings:
+        SettingsAboutView(
+          store: store,
+          onPairLocal: {
+            pairIsRemote = false
+            page = .pair
+          },
+          onPairRemote: {
+            pairIsRemote = true
+            page = .pair
+          },
+          onBack: {
+            page = .usage
+          }
+        )
+      case .usage:
         contentScroll(state: state)
       }
 
       Divider()
       footerBar
     }
-    .frame(width: 368)
-    .frame(minHeight: 240, idealHeight: idealHeight(for: state), maxHeight: 590)
+    .frame(width: 372)
+    .frame(minHeight: 260, idealHeight: idealHeight(for: state), maxHeight: 590)
   }
 
   private func idealHeight(for state: AggregatedUsageState) -> CGFloat {
-    if showingPairSheet { return 400 }
-    if state.accounts.isEmpty && state.notices.isEmpty && store.unpairedDiscoveredPeers.isEmpty
-      && store.availableUpdate == nil
-    {
-      return 270
+    switch page {
+    case .pair:
+      return 410
+    case .settings:
+      return 520
+    case .usage:
+      if state.accounts.isEmpty && state.notices.isEmpty && store.unpairedDiscoveredPeers.isEmpty
+        && store.availableUpdate == nil
+      {
+        return 275
+      }
+      let accountHeight = state.accounts.reduce(CGFloat(0)) { acc, item in
+        acc + 52 + CGFloat(item.limits.count) * 44
+      }
+      let noticeHeight = CGFloat(state.notices.count) * 58
+      let bannerHeight: CGFloat =
+        (store.unpairedDiscoveredPeers.isEmpty ? 0 : 72)
+        + (store.availableUpdate == nil ? 0 : 66)
+      return min(590, max(280, 118 + accountHeight + noticeHeight + bannerHeight))
     }
-    let accountHeight = state.accounts.reduce(CGFloat(0)) { acc, item in
-      acc + 52 + CGFloat(item.limits.count) * 44
-    }
-    let noticeHeight = CGFloat(state.notices.count) * 58
-    let bannerHeight: CGFloat =
-      (store.unpairedDiscoveredPeers.isEmpty ? 0 : 72)
-      + (store.availableUpdate == nil ? 0 : 66)
-    return min(590, max(280, 118 + accountHeight + noticeHeight + bannerHeight))
   }
 
   // MARK: - Header
@@ -81,26 +109,39 @@ struct UsagePanelView: View {
       .help("Refresh limits & sync linked machines (⌘R)")
       .accessibilityLabel("Refresh limits")
 
+      Button {
+        page = (page == .settings) ? .usage : .settings
+      } label: {
+        Image(systemName: page == .settings ? "gearshape.fill" : "gearshape")
+          .overlay(alignment: .topTrailing) {
+            if store.availableUpdate != nil && page != .settings {
+              Circle()
+                .fill(Color.green)
+                .frame(width: 6, height: 6)
+                .offset(x: 2, y: -2)
+            }
+          }
+      }
+      .buttonStyle(.borderless)
+      .keyboardShortcut(",", modifiers: .command)
+      .help("Settings & About (⌘,)")
+      .accessibilityLabel("Settings and About")
+
       Menu {
-        Toggle("Show full emails", isOn: $store.showFullEmails)
-        Toggle(
-          "Launch at login",
-          isOn: Binding(
-            get: { store.launchAtLogin },
-            set: { store.setLaunchAtLogin($0) }
-          )
-        )
+        Button("Settings & About…") {
+          page = .settings
+        }
         Divider()
         Button("Sync Linked Machines") {
           store.syncLinkedPeers()
         }
         Button("Pair Local Mac…") {
           pairIsRemote = false
-          showingPairSheet = true
+          page = .pair
         }
         Button("Add Remote Host…") {
           pairIsRemote = true
-          showingPairSheet = true
+          page = .pair
         }
         if !store.remoteHosts.isEmpty {
           Menu("Remove Host") {
@@ -132,7 +173,7 @@ struct UsagePanelView: View {
       }
       .menuStyle(.borderlessButton)
       .fixedSize()
-      .help("Options")
+      .help("More options")
     }
     .padding(.horizontal, 14)
     .padding(.vertical, 12)
@@ -265,7 +306,7 @@ struct UsagePanelView: View {
       Spacer(minLength: 4)
       Button("Enable") {
         pairIsRemote = false
-        showingPairSheet = true
+        page = .pair
       }
       .controlSize(.small)
     }
@@ -295,7 +336,7 @@ struct UsagePanelView: View {
       Spacer()
       Button("Pair") {
         pairIsRemote = hostsNeedingPair.first?.host.isRemote ?? false
-        showingPairSheet = true
+        page = .pair
       }
       .controlSize(.small)
     }
@@ -319,7 +360,7 @@ struct UsagePanelView: View {
       if store.anyPairRequired {
         Button("Pair Host…") {
           pairIsRemote = false
-          showingPairSheet = true
+          page = .pair
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
@@ -501,10 +542,18 @@ struct UsagePanelView: View {
 
   private var footerBar: some View {
     HStack(spacing: 8) {
-      Text("v\(store.appVersion) · Local time")
-        .font(.caption)
-        .foregroundStyle(.secondary)
+      Button {
+        page = (page == .settings) ? .usage : .settings
+      } label: {
+        Text("v\(store.appVersion) · Local time")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+      .buttonStyle(.plain)
+      .help("Open Settings & About")
+
       Spacer()
+
       Button("Quit") {
         NSApp.terminate(nil)
       }
@@ -515,6 +564,239 @@ struct UsagePanelView: View {
     }
     .padding(.horizontal, 14)
     .padding(.vertical, 9)
+  }
+}
+
+// MARK: - Settings & About View
+
+private struct SettingsAboutView: View {
+  @ObservedObject var store: FeedStore
+  let onPairLocal: () -> Void
+  let onPairRemote: () -> Void
+  let onBack: () -> Void
+
+  @State private var copiedEmail = false
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 14) {
+        HStack {
+          Text("Settings & About")
+            .font(.headline)
+          Spacer()
+          Button("Done") { onBack() }
+            .buttonStyle(.borderless)
+        }
+
+        // Version & Updates Card
+        VStack(alignment: .leading, spacing: 10) {
+          HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 2) {
+              Text("Version & Updates")
+                .font(.subheadline.weight(.semibold))
+              Text("Installed: v\(store.appVersion)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            Spacer()
+            versionStatusPill
+          }
+
+          if let msg = store.updateStatusMessage {
+            Text(msg)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+
+          HStack(spacing: 8) {
+            Button {
+              Task { await store.checkForUpdates(userInitiated: true) }
+            } label: {
+              HStack(spacing: 5) {
+                if store.isCheckingUpdates {
+                  ProgressView().controlSize(.mini)
+                }
+                Text(store.isCheckingUpdates ? "Checking…" : "Check for Updates")
+              }
+            }
+            .controlSize(.small)
+            .disabled(store.isCheckingUpdates || store.isInstallingUpdate)
+
+            if let update = store.availableUpdate {
+              Button(store.isInstallingUpdate ? "Updating…" : "Update to \(update.tagName)") {
+                store.installAvailableUpdate()
+              }
+              .buttonStyle(.borderedProminent)
+              .controlSize(.small)
+              .disabled(store.isInstallingUpdate)
+            }
+          }
+        }
+        .padding(12)
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+
+        // Preferences Card
+        VStack(alignment: .leading, spacing: 8) {
+          Text("Preferences")
+            .font(.subheadline.weight(.semibold))
+
+          Toggle("Show full account emails", isOn: $store.showFullEmails)
+            .font(.caption)
+          Toggle(
+            "Launch UsageBar at login",
+            isOn: Binding(
+              get: { store.launchAtLogin },
+              set: { store.setLaunchAtLogin($0) }
+            )
+          )
+          .font(.caption)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+
+        // Hosts Card
+        VStack(alignment: .leading, spacing: 8) {
+          HStack {
+            Text("Connected Machines")
+              .font(.subheadline.weight(.semibold))
+            Spacer()
+            Button("Sync Linked") {
+              store.syncLinkedPeers()
+            }
+            .controlSize(.mini)
+          }
+
+          ForEach(store.activeSnapshots, id: \.host) { snap in
+            HStack(spacing: 6) {
+              Circle()
+                .fill(snap.state.isLive ? Color.green : .orange)
+                .frame(width: 7, height: 7)
+              Text(snap.label)
+                .font(.caption.weight(.medium))
+              Text("· \(snap.state.shortLabel)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+              Spacer()
+              if snap.host.isRemote {
+                Button("Remove") {
+                  store.forgetHost(snap.host)
+                }
+                .buttonStyle(.borderless)
+                .font(.caption2)
+                .foregroundStyle(.red)
+              }
+            }
+          }
+
+          HStack(spacing: 8) {
+            Button("Pair Local Mac…") { onPairLocal() }
+              .controlSize(.small)
+            Button("Add Remote Host…") { onPairRemote() }
+              .controlSize(.small)
+          }
+          .padding(.top, 2)
+        }
+        .padding(12)
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+
+        // About Card
+        VStack(alignment: .leading, spacing: 8) {
+          HStack {
+            Text("About UsageBar")
+              .font(.subheadline.weight(.semibold))
+            Spacer()
+            Text("MIT License")
+              .font(.caption2.weight(.medium))
+              .padding(.horizontal, 6)
+              .padding(.vertical, 2)
+              .background(.primary.opacity(0.07), in: Capsule())
+              .foregroundStyle(.secondary)
+          }
+
+          Text(
+            "UsageBar is an open-source macOS menu-bar app released under the MIT License. Contributions, issues, and feedback are always welcome."
+          )
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+
+          Divider()
+
+          VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+              Image(systemName: "envelope")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 14)
+              Link("rishabh@mail.subdomain.wtf", destination: URL(string: "mailto:rishabh@mail.subdomain.wtf")!)
+                .font(.caption)
+              Spacer()
+              Button(copiedEmail ? "Copied" : "Copy") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("rishabh@mail.subdomain.wtf", forType: .string)
+                copiedEmail = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                  copiedEmail = false
+                }
+              }
+              .buttonStyle(.borderless)
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 6) {
+              Image(systemName: "at")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 14)
+              Link("X: @ri_ish_abh (x.com/ri_ish_abh)", destination: URL(string: "https://x.com/ri_ish_abh")!)
+                .font(.caption)
+            }
+
+            HStack(spacing: 6) {
+              Image(systemName: "chevron.left.forwardslash.chevron.right")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 14)
+              Link("GitHub: 07rjain/usagebar", destination: URL(string: "https://github.com/07rjain/usagebar")!)
+                .font(.caption)
+            }
+          }
+        }
+        .padding(12)
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+      }
+      .padding(14)
+    }
+    .frame(maxHeight: .infinity)
+  }
+
+  @ViewBuilder
+  private var versionStatusPill: some View {
+    if let update = store.availableUpdate {
+      Text("\(update.tagName) available")
+        .font(.caption2.weight(.semibold))
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(Color.green.opacity(0.16), in: Capsule())
+        .foregroundStyle(.green)
+    } else if store.latestCheckedVersion != nil {
+      Text("Latest")
+        .font(.caption2.weight(.semibold))
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(Color.green.opacity(0.14), in: Capsule())
+        .foregroundStyle(.green)
+    } else {
+      Text("Not checked")
+        .font(.caption2.weight(.medium))
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(.primary.opacity(0.07), in: Capsule())
+        .foregroundStyle(.secondary)
+    }
   }
 }
 
@@ -553,8 +835,18 @@ private struct PairHostView: View {
           Text("Remote HTTPS Origin")
             .font(.caption)
             .foregroundStyle(.secondary)
-          TextField("https://your-host.example.com", text: $remoteURL)
-            .textFieldStyle(.roundedBorder)
+          HStack(spacing: 6) {
+            TextField("https://your-host.example.com", text: $remoteURL)
+              .textFieldStyle(.roundedBorder)
+            Button {
+              if let clip = NSPasteboard.general.string(forType: .string) {
+                remoteURL = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+              }
+            } label: {
+              Image(systemName: "doc.on.clipboard")
+            }
+            .help("Paste URL from clipboard")
+          }
         }
         VStack(alignment: .leading, spacing: 4) {
           Text("Label (optional)")
@@ -569,8 +861,24 @@ private struct PairHostView: View {
         Text("One-time Pairing Token or Pairing Link")
           .font(.caption)
           .foregroundStyle(.secondary)
-        SecureField("Paste token or pairing URL", text: $credential)
-          .textFieldStyle(.roundedBorder)
+        HStack(spacing: 6) {
+          SecureField("Paste token or pairing URL (⌘V)", text: $credential)
+            .textFieldStyle(.roundedBorder)
+          Button("Paste") {
+            if let clip = NSPasteboard.general.string(forType: .string) {
+              let cleaned = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+              credential = cleaned
+              if isRemote && remoteURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let (_, extractedOrigin) = parsePairingInput(cleaned)
+                if let extractedOrigin {
+                  remoteURL = extractedOrigin
+                }
+              }
+            }
+          }
+          .controlSize(.small)
+          .help("Paste pairing code from clipboard")
+        }
       }
 
       Toggle(isOn: $allowPeerAutoPair) {

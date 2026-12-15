@@ -18,6 +18,8 @@ public final class FeedStore: ObservableObject {
   }
   @Published public var launchAtLogin: Bool = false
   @Published public private(set) var availableUpdate: ReleaseInfo?
+  @Published public private(set) var latestCheckedVersion: String?
+  @Published public private(set) var lastUpdateCheckDate: Date?
   @Published public private(set) var isCheckingUpdates = false
   @Published public private(set) var isInstallingUpdate = false
   @Published public private(set) var updateStatusMessage: String?
@@ -25,7 +27,6 @@ public final class FeedStore: ObservableObject {
   private var clients: [HostID: FeedClient] = [:]
   private var clockTimer: Task<Void, Never>?
   private var updateTimer: Task<Void, Never>?
-  private var lastUpdateCheckAt: Date?
 
   public init(store: SessionStore = SessionStore()) {
     self.store = store
@@ -113,7 +114,7 @@ public final class FeedStore: ObservableObject {
   public func checkForUpdates(userInitiated: Bool) async {
     guard !isCheckingUpdates && !isInstallingUpdate else { return }
     if !userInitiated,
-      let last = lastUpdateCheckAt,
+      let last = lastUpdateCheckDate,
       Date().timeIntervalSince(last) < 3600
     {
       return
@@ -124,11 +125,12 @@ public final class FeedStore: ObservableObject {
     }
     defer {
       isCheckingUpdates = false
-      lastUpdateCheckAt = Date()
     }
 
     do {
       let latest = try await ReleaseUpdater.fetchLatestRelease(currentVersion: appVersion)
+      lastUpdateCheckDate = Date()
+      latestCheckedVersion = latest.version.description
       let current = SemVer(parsing: appVersion) ?? SemVer(major: 0, minor: 0, patch: 0)
       if latest.version > current {
         availableUpdate = latest
@@ -136,13 +138,7 @@ public final class FeedStore: ObservableObject {
       } else {
         availableUpdate = nil
         if userInitiated {
-          updateStatusMessage = "You're up to date (v\(appVersion))."
-          Task { [weak self] in
-            try? await Task.sleep(for: .seconds(4))
-            if self?.updateStatusMessage == "You're up to date (v\(self?.appVersion ?? ""))." {
-              self?.updateStatusMessage = nil
-            }
-          }
+          updateStatusMessage = "You're on the latest version (v\(appVersion))."
         }
       }
     } catch {

@@ -102,39 +102,38 @@ public enum ProtocolParser {
   }
 
   public static func applyCheckStamps(
-    providers: inout [ProviderRecord],
-    sources: inout [UsageLimitSourceRecord],
+    to snapshot: inout FeedSnapshot,
     providerStamps: [ProviderCheckStamp],
     sourceStamps: [SourceCheckStamp]
   ) {
     if !providerStamps.isEmpty {
       let byId = Dictionary(uniqueKeysWithValues: providerStamps.map { ($0.instanceId, $0) })
-      for idx in providers.indices {
-        guard let stamp = byId[providers[idx].instanceId] else { continue }
+      for idx in snapshot.providers.indices {
+        guard let stamp = byId[snapshot.providers[idx].instanceId] else { continue }
         if let limitsChecked = stamp.usageLimitsCheckedAt ?? stamp.checkedAt,
-          providers[idx].usageLimits != nil
+          snapshot.providers[idx].usageLimits != nil
         {
-          providers[idx].usageLimits?.checkedAt = limitsChecked
+          snapshot.providers[idx].usageLimits?.checkedAt = limitsChecked
         }
       }
     }
 
     if !sourceStamps.isEmpty {
       let byId = Dictionary(uniqueKeysWithValues: sourceStamps.map { ($0.id, $0) })
-      for sIdx in sources.indices {
-        guard let stamp = byId[sources[sIdx].id] else { continue }
+      for sIdx in snapshot.sources.indices {
+        guard let stamp = byId[snapshot.sources[sIdx].id] else { continue }
         if let sourceChecked = stamp.checkedAt {
-          sources[sIdx].checkedAt = sourceChecked
+          snapshot.sources[sIdx].checkedAt = sourceChecked
         }
         for accStamp in stamp.accounts {
           if let i = accStamp.index,
             i >= 0,
-            i < sources[sIdx].accounts.count,
-            sources[sIdx].accounts[i].id == accStamp.id
+            i < snapshot.sources[sIdx].accounts.count,
+            snapshot.sources[sIdx].accounts[i].id == accStamp.id
           {
-            sources[sIdx].accounts[i].usageLimits.checkedAt = accStamp.checkedAt
-          } else if let matchIdx = sources[sIdx].accounts.firstIndex(where: { $0.id == accStamp.id }) {
-            sources[sIdx].accounts[matchIdx].usageLimits.checkedAt = accStamp.checkedAt
+            snapshot.sources[sIdx].accounts[i].usageLimits.checkedAt = accStamp.checkedAt
+          } else if let matchIdx = snapshot.sources[sIdx].accounts.firstIndex(where: { $0.id == accStamp.id }) {
+            snapshot.sources[sIdx].accounts[matchIdx].usageLimits.checkedAt = accStamp.checkedAt
           }
         }
       }

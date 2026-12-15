@@ -350,8 +350,7 @@ public actor FeedClient {
 
     case .checkStampsUpdated(let providerStamps, let sourceStamps):
       ProtocolParser.applyCheckStamps(
-        providers: &snapshot.providers,
-        sources: &snapshot.sources,
+        to: &snapshot,
         providerStamps: providerStamps,
         sourceStamps: sourceStamps
       )

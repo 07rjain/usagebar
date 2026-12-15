@@ -135,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       let screen = window.screen,
       isPointVisibleInMenuBar(window.frame.centerPoint, on: screen)
     {
-      NSApp.activate(ignoringOtherApps: false)
+      NSApp.activate(ignoringOtherApps: true)
       popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
       return
     }

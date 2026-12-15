@@ -50,7 +50,7 @@ enum ProtocolAndAggregatorTests {
     let t0 = Date(timeIntervalSince1970: 1_700_000_000)
     let t1 = Date(timeIntervalSince1970: 1_700_000_600)
 
-    var providers = [
+    let providers = [
       ProviderRecord(
         instanceId: "p1",
         driver: "codex",
@@ -61,7 +61,7 @@ enum ProtocolAndAggregatorTests {
         )
       )
     ]
-    var sources = [
+    let sources = [
       UsageLimitSourceRecord(
         id: "src1",
         kind: "cliproxy",
@@ -101,14 +101,20 @@ enum ProtocolAndAggregatorTests {
     guard case .checkStampsUpdated(let pStamps, let sStamps) = stampEvent else {
       throw TestFailure.failed("Expected checkStampsUpdated")
     }
+    final class SnapshotHolder {
+      var snapshot: FeedSnapshot
+      init(_ snapshot: FeedSnapshot) { self.snapshot = snapshot }
+    }
+    let holder = SnapshotHolder(
+      FeedSnapshot(host: .local, state: .live, providers: providers, sources: sources)
+    )
     ProtocolParser.applyCheckStamps(
-      providers: &providers,
-      sources: &sources,
+      to: &holder.snapshot,
       providerStamps: pStamps,
       sourceStamps: sStamps
     )
-    try expect(abs((providers[0].usageLimits?.checkedAt.timeIntervalSince1970 ?? 0) - t1.timeIntervalSince1970) < 0.01)
-    try expect(abs(sources[0].accounts[0].usageLimits.checkedAt.timeIntervalSince1970 - t1.timeIntervalSince1970) < 0.01)
+    try expect(abs((holder.snapshot.providers[0].usageLimits?.checkedAt.timeIntervalSince1970 ?? 0) - t1.timeIntervalSince1970) < 0.01)
+    try expect(abs(holder.snapshot.sources[0].accounts[0].usageLimits.checkedAt.timeIntervalSince1970 - t1.timeIntervalSince1970) < 0.01)
   }
 
   static func deduplicationAsymmetricWorkspaceAndSingleWorkspaceInference() throws {

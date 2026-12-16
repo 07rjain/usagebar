@@ -47,6 +47,7 @@ struct TestMain {
       ("Protocol: checkStamps duplicate safety & limits-only checkedAt", ProtocolAndAggregatorTests.checkStampsHandlesDuplicatesAndDoesNotFakeLimitsFreshness),
       ("Protocol: peerLinks.names & peerLinks.pairClient RPC parsing", ProtocolAndAggregatorTests.peerLinksRpcParsing),
       ("WebSocket: long-lived resource timeout & liveness policy", ProtocolAndAggregatorTests.webSocketConfigAndLivenessPolicy),
+      ("UI: UsageBand 4-tier boundaries (0-25/25-50/50-75/75-100)", ProtocolAndAggregatorTests.usageBandQuarterBoundaries),
       ("Aggregator: asymmetric workspaceId single-workspace inference", ProtocolAndAggregatorTests.deduplicationAsymmetricWorkspaceAndSingleWorkspaceInference),
       ("Aggregator: credentialFingerprint & shared remote endpoint without email", ProtocolAndAggregatorTests.deduplicationByCredentialFingerprintAndRemoteEndpointWithoutEmail),
       ("Aggregator: HTTP quotaAccounts deduplication across hosts", ProtocolAndAggregatorTests.httpQuotaAccountsDeduplication),

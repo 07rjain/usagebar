@@ -581,4 +581,22 @@ enum ProtocolAndAggregatorTests {
     try expect(abs((snap.providers[0].usageLimits?.checkedAt.timeIntervalSince1970 ?? 0) - t0.timeIntervalSince1970) < 0.01)
     try expect(abs(snap.sources[0].checkedAt.timeIntervalSince1970 - t2.timeIntervalSince1970) < 0.01)
   }
+
+  static func usageBandQuarterBoundaries() throws {
+    try expectEqual(UsageBand(usedPercent: -5), .low)
+    try expectEqual(UsageBand(usedPercent: 0), .low)
+    try expectEqual(UsageBand(usedPercent: 24.9), .low)
+    try expectEqual(UsageBand(usedPercent: 25), .moderate)
+    try expectEqual(UsageBand(usedPercent: 49.9), .moderate)
+    try expectEqual(UsageBand(usedPercent: 50), .high)
+    try expectEqual(UsageBand(usedPercent: 74.9), .high)
+    try expectEqual(UsageBand(usedPercent: 75), .critical)
+    try expectEqual(UsageBand(usedPercent: 100), .critical)
+    try expectEqual(UsageBand(usedPercent: 140), .critical)
+    try expectEqual(UsageBand(usedPercent: .nan), .low)
+    try expectEqual(UsageBand.low.rangeLabel, "0–25%")
+    try expectEqual(UsageBand.moderate.rangeLabel, "25–50%")
+    try expectEqual(UsageBand.high.rangeLabel, "50–75%")
+    try expectEqual(UsageBand.critical.rangeLabel, "75–100%")
+  }
 }

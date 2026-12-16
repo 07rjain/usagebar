@@ -9,6 +9,7 @@ private enum PanelPage: Equatable {
 }
 
 struct UsagePanelView: View {
+  @Environment(\.colorScheme) private var colorScheme
   @ObservedObject var store: FeedStore
   @State private var page: PanelPage = .usage
   @State private var pairIsRemote = false
@@ -215,7 +216,7 @@ struct UsagePanelView: View {
 
   private func contentScroll(state: AggregatedUsageState) -> some View {
     ScrollView {
-      VStack(spacing: 10) {
+      VStack(spacing: 11) {
         if let update = store.availableUpdate {
           updateAvailableBanner(update)
         } else if let statusMsg = store.updateStatusMessage {
@@ -244,7 +245,7 @@ struct UsagePanelView: View {
           }
         }
       }
-      .padding(12)
+      .padding(13)
     }
     .frame(maxHeight: .infinity)
   }
@@ -371,79 +372,172 @@ struct UsagePanelView: View {
   }
 
   private func accountCard(_ account: AggregatedAccount) -> some View {
-    VStack(alignment: .leading, spacing: 10) {
-      HStack(alignment: .firstTextBaseline, spacing: 6) {
-        Text(account.driverDisplayName)
-          .font(.headline)
+    let cardShape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+    let peakPercent = account.limits.map(\.usedPercent).max() ?? 0
+    let accentColor = barTint(percent: peakPercent, isStale: account.isStale)
+    let isDark = colorScheme == .dark
 
-        if let plan = account.plan {
-          Text(plan)
-            .font(.caption2.weight(.medium))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(.primary.opacity(0.07), in: Capsule())
-            .foregroundStyle(.secondary)
-        }
+    return VStack(alignment: .leading, spacing: 10) {
+      VStack(alignment: .leading, spacing: 5) {
+        HStack(alignment: .center, spacing: 6) {
+          Circle()
+            .fill(accentColor)
+            .frame(width: 7.5, height: 7.5)
+            .shadow(color: account.isStale ? .clear : accentColor.opacity(0.45), radius: 2.5, x: 0, y: 0)
 
-        Spacer()
+          Text(account.driverDisplayName)
+            .font(.headline)
 
-        if account.isStale {
-          Text("Stale")
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Color.orange.opacity(0.18), in: Capsule())
-            .foregroundStyle(.orange)
-        }
-
-        if account.updatedAt != .distantPast {
-          Text(relativeAge(account.updatedAt, relativeTo: store.now))
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .help(account.updatedAt.formatted(date: .abbreviated, time: .shortened))
-        }
-      }
-
-      HStack(spacing: 6) {
-        if let subtitle = accountSubtitle(account) {
-          Text(subtitle)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .truncationMode(.middle)
-        }
-        Spacer()
-        provenancePills(account)
-      }
-
-      ForEach(account.limits, id: \.id) { window in
-        VStack(alignment: .leading, spacing: 4) {
-          HStack {
-            Text(window.label)
-              .font(.subheadline)
-              .lineLimit(1)
-            Spacer()
-            Text(window.usedPercent.formatted(.number.precision(.fractionLength(0...1))) + "% used")
-              .font(.subheadline.weight(.medium))
-              .monospacedDigit()
+          if let plan = account.plan {
+            Text(plan)
+              .font(.caption2.weight(.medium))
+              .padding(.horizontal, 6.5)
+              .padding(.vertical, 2)
+              .background(.primary.opacity(isDark ? 0.09 : 0.065), in: Capsule())
+              .overlay(Capsule().strokeBorder(.primary.opacity(isDark ? 0.10 : 0.06), lineWidth: 0.5))
+              .foregroundStyle(.secondary)
           }
-          ProgressView(value: min(100, max(0, window.usedPercent)), total: 100)
-            .tint(barTint(percent: window.usedPercent, isStale: account.isStale))
-          if let reset = window.resetsAt {
-            Text(resetDescription(reset, relativeTo: store.now))
+
+          Spacer()
+
+          if account.isStale {
+            Text("Stale")
+              .font(.caption2.weight(.semibold))
+              .padding(.horizontal, 6)
+              .padding(.vertical, 2)
+              .background(Color.orange.opacity(0.18), in: Capsule())
+              .foregroundStyle(.orange)
+          }
+
+          if account.updatedAt != .distantPast {
+            Text(relativeAge(account.updatedAt, relativeTo: store.now))
               .font(.caption)
               .foregroundStyle(.secondary)
+              .help(account.updatedAt.formatted(date: .abbreviated, time: .shortened))
+          }
+        }
+
+        HStack(spacing: 6) {
+          if let subtitle = accountSubtitle(account) {
+            Text(subtitle)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+              .truncationMode(.middle)
+          }
+          Spacer()
+          provenancePills(account)
+        }
+      }
+
+      Divider()
+        .opacity(isDark ? 0.55 : 0.45)
+
+      VStack(alignment: .leading, spacing: 9) {
+        ForEach(account.limits, id: \.id) { window in
+          VStack(alignment: .leading, spacing: 5) {
+            HStack {
+              Text(window.label)
+                .font(.subheadline)
+                .lineLimit(1)
+              Spacer()
+              Text(window.usedPercent.formatted(.number.precision(.fractionLength(0...1))) + "% used")
+                .font(.subheadline.weight(.semibold))
+                .monospacedDigit()
+            }
+            usageProgressBar(percent: window.usedPercent, isStale: account.isStale)
+            if let reset = window.resetsAt {
+              Text(resetDescription(reset, relativeTo: store.now))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
           }
         }
       }
     }
-    .padding(12)
-    .background(.primary.opacity(account.isStale ? 0.025 : 0.045), in: RoundedRectangle(cornerRadius: 12))
-    .opacity(account.isStale ? 0.78 : 1.0)
+    .padding(13)
+    .background(
+      cardShape.fill(
+        LinearGradient(
+          colors: isDark
+            ? [
+              Color.white.opacity(account.isStale ? 0.045 : 0.085),
+              Color.white.opacity(account.isStale ? 0.025 : 0.038),
+            ]
+            : [
+              Color(nsColor: .controlBackgroundColor).opacity(account.isStale ? 0.70 : 0.96),
+              Color(nsColor: .controlBackgroundColor).opacity(account.isStale ? 0.58 : 0.84),
+            ],
+          startPoint: .top,
+          endPoint: .bottom
+        )
+      )
+    )
+    .overlay(
+      cardShape.strokeBorder(
+        LinearGradient(
+          colors: isDark
+            ? [Color.white.opacity(account.isStale ? 0.10 : 0.19), Color.white.opacity(0.05)]
+            : [Color.white.opacity(0.85), Color.black.opacity(0.11)],
+          startPoint: .top,
+          endPoint: .bottom
+        ),
+        lineWidth: 1
+      )
+    )
+    .shadow(
+      color: .black.opacity(isDark ? 0.30 : 0.055),
+      radius: 1.5,
+      x: 0,
+      y: 1
+    )
+    .shadow(
+      color: .black.opacity(isDark ? 0.22 : 0.08),
+      radius: 6,
+      x: 0,
+      y: 3
+    )
+    .opacity(account.isStale ? 0.80 : 1.0)
+  }
+
+  private func usageProgressBar(percent: Double, isStale: Bool) -> some View {
+    let clamped = min(100, max(0, percent.isFinite ? percent : 0))
+    let tint = barTint(percent: clamped, isStale: isStale)
+    let isDark = colorScheme == .dark
+
+    return GeometryReader { geo in
+      let fillWidth = clamped <= 0 ? 0 : max(6, geo.size.width * CGFloat(clamped / 100.0))
+      ZStack(alignment: .leading) {
+        Capsule()
+          .fill(.primary.opacity(isDark ? 0.12 : 0.09))
+          .overlay(
+            Capsule()
+              .strokeBorder(.primary.opacity(isDark ? 0.09 : 0.07), lineWidth: 0.5)
+          )
+
+        if fillWidth > 0 {
+          Capsule()
+            .fill(
+              LinearGradient(
+                colors: [tint.opacity(0.88), tint],
+                startPoint: .leading,
+                endPoint: .trailing
+              )
+            )
+            .overlay(
+              Capsule()
+                .strokeBorder(Color.white.opacity(isDark ? 0.18 : 0.28), lineWidth: 0.5)
+            )
+            .frame(width: min(geo.size.width, fillWidth))
+        }
+      }
+    }
+    .frame(height: 6.5)
   }
 
   private func noticeCard(_ notice: AggregatedNotice) -> some View {
-    HStack(alignment: .top, spacing: 8) {
+    let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+    return HStack(alignment: .top, spacing: 8) {
       Image(systemName: "exclamationmark.triangle.fill")
         .foregroundStyle(.orange)
         .font(.caption)
@@ -464,8 +558,9 @@ struct UsagePanelView: View {
           .fixedSize(horizontal: false, vertical: true)
       }
     }
-    .padding(10)
-    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+    .padding(11)
+    .background(Color.orange.opacity(0.08), in: shape)
+    .overlay(shape.strokeBorder(Color.orange.opacity(0.22), lineWidth: 0.75))
   }
 
   private func provenancePills(_ account: AggregatedAccount) -> some View {
@@ -505,9 +600,25 @@ struct UsagePanelView: View {
 
   private func barTint(percent: Double, isStale: Bool) -> Color {
     if isStale { return .secondary }
-    if percent >= 90 { return .red }
-    if percent >= 75 { return .orange }
-    return .accentColor
+    let isDark = colorScheme == .dark
+    switch UsageBand(usedPercent: percent) {
+    case .low:
+      return isDark
+        ? Color(red: 0.19, green: 0.82, blue: 0.35)
+        : Color(red: 0.12, green: 0.68, blue: 0.27)
+    case .moderate:
+      return isDark
+        ? Color(red: 1.0, green: 0.84, blue: 0.04)
+        : Color(red: 0.85, green: 0.61, blue: 0.0)
+    case .high:
+      return isDark
+        ? Color(red: 1.0, green: 0.62, blue: 0.04)
+        : Color(red: 0.94, green: 0.47, blue: 0.0)
+    case .critical:
+      return isDark
+        ? Color(red: 1.0, green: 0.27, blue: 0.23)
+        : Color(red: 0.90, green: 0.20, blue: 0.16)
+    }
   }
 
   private func relativeAge(_ date: Date, relativeTo now: Date) -> String {

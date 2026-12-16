@@ -399,6 +399,39 @@ public struct UsageLimitSourceRecord: Sendable, Equatable {
 
 // MARK: - Aggregated View Models
 
+public enum UsageBand: String, Sendable, Equatable {
+  /// 0–25% used (75–100% remaining)
+  case low
+  /// 25–50% used (50–75% remaining)
+  case moderate
+  /// 50–75% used (25–50% remaining)
+  case high
+  /// 75–100% used (0–25% remaining)
+  case critical
+
+  public init(usedPercent: Double) {
+    let clamped = min(100, max(0, usedPercent.isFinite ? usedPercent : 0))
+    if clamped >= 75 {
+      self = .critical
+    } else if clamped >= 50 {
+      self = .high
+    } else if clamped >= 25 {
+      self = .moderate
+    } else {
+      self = .low
+    }
+  }
+
+  public var rangeLabel: String {
+    switch self {
+    case .low: return "0–25%"
+    case .moderate: return "25–50%"
+    case .high: return "50–75%"
+    case .critical: return "75–100%"
+    }
+  }
+}
+
 public struct AggregatedAccount: Sendable, Equatable, Identifiable {
   public let id: String
   public let driver: String

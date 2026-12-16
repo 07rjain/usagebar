@@ -253,12 +253,13 @@ public final class FeedStore: ObservableObject {
 
     let refreshThreshold: TimeInterval = 60
     for (host, snap) in snapshots {
-      if snap.state.isLive,
-        let last = snap.lastMessageAt,
-        now.timeIntervalSince(last) > refreshThreshold,
-        let client = clients[host]
-      {
-        Task { await client.refresh() }
+      guard let client = clients[host] else { continue }
+      if snap.state.isLive {
+        if snap.lastMessageAt == nil || now.timeIntervalSince(snap.lastMessageAt!) > refreshThreshold {
+          Task { await client.refresh() }
+        }
+      } else if case .offline = snap.state {
+        Task { await client.wake() }
       }
     }
   }

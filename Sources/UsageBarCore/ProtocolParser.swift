@@ -180,10 +180,13 @@ public enum ProtocolParser {
     sourceStamps: [SourceCheckStamp]
   ) {
     if !providerStamps.isEmpty {
-      let byId = Dictionary(uniqueKeysWithValues: providerStamps.map { ($0.instanceId, $0) })
+      let byId = Dictionary(
+        providerStamps.map { ($0.instanceId, $0) },
+        uniquingKeysWith: { _, latest in latest }
+      )
       for idx in snapshot.providers.indices {
         guard let stamp = byId[snapshot.providers[idx].instanceId] else { continue }
-        if let limitsChecked = stamp.usageLimitsCheckedAt ?? stamp.checkedAt,
+        if let limitsChecked = stamp.usageLimitsCheckedAt,
           snapshot.providers[idx].usageLimits != nil
         {
           snapshot.providers[idx].usageLimits?.checkedAt = limitsChecked
@@ -192,7 +195,10 @@ public enum ProtocolParser {
     }
 
     if !sourceStamps.isEmpty {
-      let byId = Dictionary(uniqueKeysWithValues: sourceStamps.map { ($0.id, $0) })
+      let byId = Dictionary(
+        sourceStamps.map { ($0.id, $0) },
+        uniquingKeysWith: { _, latest in latest }
+      )
       for sIdx in snapshot.sources.indices {
         guard let stamp = byId[snapshot.sources[sIdx].id] else { continue }
         if let sourceChecked = stamp.checkedAt {

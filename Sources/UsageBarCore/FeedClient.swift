@@ -9,7 +9,7 @@ public actor FeedClient {
   private let onPeerPaired: @Sendable (HostID) -> Void
 
   private var snapshot: FeedSnapshot
-  private var activeSocket: URLSessionWebSocketTask?
+  private var activeConnection: WebSocketConnection?
   private var backoffSleepTask: Task<Bool, Never>?
   private var runTask: Task<Void, Never>?
 
@@ -18,12 +18,15 @@ public actor FeedClient {
   private var pendingPeerNamesIds = Set<String>()
   private var pendingPeerPairRequests = [String: String]() // requestId -> environmentId
   private var inFlightPeerAutoPairs = Set<String>()
+  private var lastWireActivityAt = Date.distantPast
   private var forceRenew = false
+  private var immediateReconnect = false
+  private var pendingRefreshAfterConnect = false
   private var stopped = false
 
-  private let renewalLeadSeconds: TimeInterval = 300
-  private let pingIntervalSeconds: TimeInterval = 45
-  private let pingTimeoutSeconds: TimeInterval = 15
+  private let renewalLeadSeconds: TimeInterval = FeedLivenessPolicy.defaultRenewalLeadSeconds
+  private let livenessCheckIntervalSeconds: TimeInterval = 15
+  private let refreshTimeoutSeconds: TimeInterval = 25
   private let backgroundRefreshIntervalSeconds: TimeInterval = 300
   private let pairPollIntervalSeconds: TimeInterval = 5
 
@@ -58,22 +61,27 @@ public actor FeedClient {
 
   public func stop() {
     stopped = true
+    immediateReconnect = false
+    pendingRefreshAfterConnect = false
     backoffSleepTask?.cancel()
-    activeSocket?.cancel(with: .goingAway, reason: nil)
-    activeSocket = nil
+    closeActiveConnection()
     runTask?.cancel()
     runTask = nil
   }
 
   public func wake() {
+    immediateReconnect = true
     backoffSleepTask?.cancel()
-    if let ws = activeSocket {
-      ws.cancel(with: .goingAway, reason: nil)
+    if let conn = activeConnection {
+      conn.close(with: FeedLoopError.retryable("Reconnecting…"))
     }
   }
 
   public func refresh() {
-    guard let ws = activeSocket, snapshot.state.isLive else {
+    guard let conn = activeConnection, snapshot.state.isLive else {
+      pendingRefreshAfterConnect = true
+      immediateReconnect = true
+      snapshot.isRefreshing = true
       snapshot.lastRefreshError = nil
       emit()
       wake()
@@ -83,17 +91,17 @@ public actor FeedClient {
     snapshot.lastRefreshError = nil
     emit()
     Task { [weak self] in
-      await self?.sendRefreshRPC(on: ws)
-      await self?.sendPeerLinksNamesRPC(on: ws)
+      await self?.sendRefreshRPC(on: conn)
+      await self?.sendPeerLinksNamesRPC(on: conn)
     }
   }
 
   public func syncLinkedPeers() {
-    guard let ws = activeSocket, snapshot.state.isLive else { return }
+    guard let conn = activeConnection, snapshot.state.isLive else { return }
     snapshot.peerIssues.removeAll()
     emit()
     Task { [weak self] in
-      await self?.sendPeerLinksNamesRPC(on: ws)
+      await self?.sendPeerLinksNamesRPC(on: conn)
     }
   }
 
@@ -108,7 +116,7 @@ public actor FeedClient {
 
     while !Task.isCancelled && !stopped {
       snapshot.state = .connecting
-      snapshot.isRefreshing = false
+      snapshot.isRefreshing = pendingRefreshAfterConnect
       emit()
 
       let previousMessageAt = snapshot.lastMessageAt
@@ -121,9 +129,11 @@ public actor FeedClient {
         case .pairRequired(let msg):
           snapshot.state = .pairRequired(msg)
           snapshot.isRefreshing = false
+          pendingRefreshAfterConnect = false
+          immediateReconnect = false
           clearPendingRPCs()
           emit()
-          closeActiveSocket()
+          closeActiveConnection()
           await waitUntilPairOrWake()
           retryDelay = 2
           continue
@@ -144,9 +154,11 @@ public actor FeedClient {
       } catch let err as SessionStoreError {
         snapshot.state = .pairRequired(err.localizedDescription)
         snapshot.isRefreshing = false
+        pendingRefreshAfterConnect = false
+        immediateReconnect = false
         clearPendingRPCs()
         emit()
-        closeActiveSocket()
+        closeActiveConnection()
         await waitUntilPairOrWake()
         retryDelay = 2
         continue
@@ -157,13 +169,18 @@ public actor FeedClient {
         snapshot.state = .offline(error.localizedDescription)
       }
 
-      closeActiveSocket()
-      snapshot.isRefreshing = false
+      closeActiveConnection()
+      let retryImmediately = immediateReconnect || (forceRenew && !wasForced)
+      immediateReconnect = false
+      if !retryImmediately {
+        pendingRefreshAfterConnect = false
+      }
+      snapshot.isRefreshing = retryImmediately && pendingRefreshAfterConnect
       clearPendingRPCs()
       emit()
 
       if stopped || Task.isCancelled { break }
-      if forceRenew && !wasForced {
+      if retryImmediately {
         retryDelay = 2
         continue
       }
@@ -213,9 +230,9 @@ public actor FeedClient {
     return completed
   }
 
-  private func closeActiveSocket() {
-    activeSocket?.cancel(with: .goingAway, reason: nil)
-    activeSocket = nil
+  private func closeActiveConnection() {
+    activeConnection?.close()
+    activeConnection = nil
   }
 
   // MARK: - Connection, Auth & Stream
@@ -275,38 +292,30 @@ public actor FeedClient {
     let ticket = try await fetchWebSocketTicket(session: session, at: baseURL, alreadyRenewed: needsExchange)
     let wsURL = try buildWebSocketURL(baseURL: baseURL, ticket: ticket, session: session)
 
-    let ws = httpClient.webSocketTask(with: wsURL)
-    activeSocket = ws
-    ws.resume()
+    let conn = WebSocketConnection(url: wsURL)
+    activeConnection = conn
+    lastWireActivityAt = Date()
+    conn.start()
 
-    let renewalSeconds = max(1, session.expires.timeIntervalSinceNow - renewalLeadSeconds)
-    let renewalTask = Task { [weak self] in
-      do {
-        try await Task.sleep(for: .seconds(renewalSeconds))
-      } catch {
-        return
-      }
-      await self?.triggerScheduledRenewal(for: ws)
-    }
-
-    let pingTask = Task { [weak self] in
-      await self?.runPingWatchdog(for: ws)
+    let sessionExpiresAt = session.expires
+    let watchdogTask = Task { [weak self] in
+      await self?.runLivenessWatchdog(for: conn, expiresAt: sessionExpiresAt)
     }
 
     let periodicRefreshTask = Task { [weak self] in
-      await self?.runPeriodicRefresh(for: ws)
+      await self?.runPeriodicRefresh(for: conn)
     }
 
     defer {
-      renewalTask.cancel()
-      pingTask.cancel()
+      watchdogTask.cancel()
       periodicRefreshTask.cancel()
+      conn.close()
     }
 
     sequence = 1
     clearPendingRPCs()
     try await sendRPC(
-      on: ws,
+      on: conn,
       tag: "subscribeServerConfig",
       payload: [
         "usageLimitSources": true,
@@ -318,32 +327,27 @@ public actor FeedClient {
     )
 
     // Discover all interconnected peer environments on this host
-    await sendPeerLinksNamesRPC(on: ws)
+    await sendPeerLinksNamesRPC(on: conn)
 
-    while !Task.isCancelled && !stopped {
-      let message = try await ws.receive()
-      let data: Data
-      switch message {
-      case .string(let text):
-        data = Data(text.utf8)
-      case .data(let raw):
-        data = raw
-      @unknown default:
-        continue
-      }
+    for try await data in conn.messages {
+      if Task.isCancelled || stopped { break }
+      lastWireActivityAt = Date()
 
-      guard let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      guard let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         continue
       }
 
       switch dict["_tag"] as? String {
       case "Ping":
-        try await sendJSON(["_tag": "Pong"], on: ws)
+        try await sendJSON(["_tag": "Pong"], on: conn)
+
+      case "Pong":
+        break
 
       case "Chunk":
         if let values = dict["values"] as? [[String: Any]] {
           for item in values {
-            handleStreamEvent(item)
+            handleStreamEvent(item, on: conn)
           }
         }
 
@@ -367,7 +371,7 @@ public actor FeedClient {
           emit()
         } else if let reqId, pendingPeerNamesIds.remove(reqId) != nil {
           if let peers = ProtocolParser.parsePeerLinksNames(exitDict: exitDict) {
-            await handleDiscoveredPeers(peers, on: ws)
+            await handleDiscoveredPeers(peers, on: conn)
           }
         } else if let reqId, let peerEnvId = pendingPeerPairRequests.removeValue(forKey: reqId) {
           let outcome = ProtocolParser.parsePeerPairClientOutcome(exitDict: exitDict)
@@ -378,22 +382,30 @@ public actor FeedClient {
         break
       }
     }
+
+    if !Task.isCancelled && !stopped {
+      throw FeedLoopError.retryable("Connection closed by server.")
+    }
   }
 
-  private func handleStreamEvent(_ dict: [String: Any]) {
+  private func handleStreamEvent(_ dict: [String: Any], on conn: WebSocketConnection) {
     let event = ProtocolParser.parseServerConfigEvent(dict)
     switch event {
     case .providersSnapshot(let providers), .providerStatuses(let providers):
       snapshot.providers = providers
       snapshot.lastMessageAt = Date()
       snapshot.state = .live
+      snapshot.lastRefreshError = nil
       emit()
+      triggerPendingRefreshIfNeeded(on: conn)
 
     case .usageLimitSourcesUpdated(let sources):
       snapshot.sources = sources
       snapshot.lastMessageAt = Date()
       snapshot.state = .live
+      snapshot.lastRefreshError = nil
       emit()
+      triggerPendingRefreshIfNeeded(on: conn)
 
     case .checkStampsUpdated(let providerStamps, let sourceStamps):
       ProtocolParser.applyCheckStamps(
@@ -403,27 +415,40 @@ public actor FeedClient {
       )
       snapshot.lastMessageAt = Date()
       snapshot.state = .live
+      snapshot.lastRefreshError = nil
       emit()
+      triggerPendingRefreshIfNeeded(on: conn)
 
     case .ignored:
       break
     }
   }
 
+  private func triggerPendingRefreshIfNeeded(on conn: WebSocketConnection) {
+    guard pendingRefreshAfterConnect, activeConnection === conn else { return }
+    pendingRefreshAfterConnect = false
+    snapshot.isRefreshing = true
+    emit()
+    Task { [weak self] in
+      await self?.sendRefreshRPC(on: conn, trackUI: true)
+      await self?.sendPeerLinksNamesRPC(on: conn)
+    }
+  }
+
   // MARK: - Transitive Peer Discovery & Auto-Pairing
 
-  private func sendPeerLinksNamesRPC(on ws: URLSessionWebSocketTask) async {
-    guard activeSocket === ws else { return }
-    if let reqId = try? await sendRPC(on: ws, tag: "peerLinks.names", payload: [:]) {
+  private func sendPeerLinksNamesRPC(on conn: WebSocketConnection) async {
+    guard activeConnection === conn else { return }
+    if let reqId = try? await sendRPC(on: conn, tag: "peerLinks.names", payload: [:]) {
       pendingPeerNamesIds.insert(reqId)
     }
   }
 
-  private func handleDiscoveredPeers(_ peers: [PeerLinkSummary], on ws: URLSessionWebSocketTask) async {
+  private func handleDiscoveredPeers(_ peers: [PeerLinkSummary], on conn: WebSocketConnection) async {
     snapshot.discoveredPeers = peers
     emit()
 
-    guard snapshot.canAutoPairPeers, activeSocket === ws else { return }
+    guard snapshot.canAutoPairPeers, activeConnection === conn else { return }
 
     for peer in peers {
       if peer.environmentId == snapshot.environmentId { continue }
@@ -432,7 +457,7 @@ public actor FeedClient {
 
       inFlightPeerAutoPairs.insert(peer.environmentId)
       if let reqId = try? await sendRPC(
-        on: ws,
+        on: conn,
         tag: "peerLinks.pairClient",
         payload: ["environmentId": peer.environmentId]
       ) {
@@ -526,64 +551,57 @@ public actor FeedClient {
 
   // MARK: - Timers & Watchdog
 
-  private func triggerScheduledRenewal(for ws: URLSessionWebSocketTask) {
-    guard activeSocket === ws else { return }
-    forceRenew = true
-    ws.cancel(with: .goingAway, reason: nil)
-  }
-
-  private func runPingWatchdog(for ws: URLSessionWebSocketTask) async {
+  /// Monitors both wall-clock token expiry and application-level WebSocket heartbeats
+  /// without calling `URLSessionWebSocketTask.sendPing` (which can deadlock or SIGSEGV in CFNetwork).
+  private func runLivenessWatchdog(for conn: WebSocketConnection, expiresAt: Date) async {
     while !Task.isCancelled && !stopped {
       do {
-        try await Task.sleep(for: .seconds(pingIntervalSeconds))
+        try await Task.sleep(for: .seconds(livenessCheckIntervalSeconds))
       } catch {
         return
       }
-      guard activeSocket === ws else { return }
-      let alive = await sendPingWithTimeout(ws: ws, timeout: pingTimeoutSeconds)
-      if !alive {
-        if activeSocket === ws {
-          ws.cancel(with: .goingAway, reason: nil)
-        }
+      guard activeConnection === conn else { return }
+
+      switch FeedLivenessPolicy.evaluate(
+        now: Date(),
+        lastWireActivityAt: lastWireActivityAt,
+        tokenExpiresAt: expiresAt,
+        renewalLeadSeconds: renewalLeadSeconds
+      ) {
+      case .healthy:
+        continue
+
+      case .sendPing:
+        try? await sendJSON(["_tag": "Ping"], on: conn)
+
+      case .disconnectStale:
+        conn.close(with: FeedLoopError.retryable("Connection timed out (no server heartbeat)."))
+        return
+
+      case .renewToken:
+        forceRenew = true
+        immediateReconnect = true
+        conn.close(with: FeedLoopError.retryable("Renewing session token."))
         return
       }
     }
   }
 
-  private func sendPingWithTimeout(ws: URLSessionWebSocketTask, timeout: TimeInterval) async -> Bool {
-    await withTaskGroup(of: Bool.self) { group in
-      group.addTask {
-        await withCheckedContinuation { continuation in
-          ws.sendPing { error in
-            continuation.resume(returning: error == nil)
-          }
-        }
-      }
-      group.addTask {
-        try? await Task.sleep(for: .seconds(timeout))
-        return false
-      }
-      let result = await group.next() ?? false
-      group.cancelAll()
-      return result
-    }
-  }
-
-  private func runPeriodicRefresh(for ws: URLSessionWebSocketTask) async {
+  private func runPeriodicRefresh(for conn: WebSocketConnection) async {
     while !Task.isCancelled && !stopped {
       do {
         try await Task.sleep(for: .seconds(backgroundRefreshIntervalSeconds))
       } catch {
         return
       }
-      guard activeSocket === ws, snapshot.state.isLive else { return }
-      await sendRefreshRPC(on: ws, trackUI: false)
-      await sendPeerLinksNamesRPC(on: ws)
+      guard activeConnection === conn, snapshot.state.isLive else { return }
+      await sendRefreshRPC(on: conn, trackUI: false)
+      await sendPeerLinksNamesRPC(on: conn)
     }
   }
 
-  private func sendRefreshRPC(on ws: URLSessionWebSocketTask, trackUI: Bool = true) async {
-    guard activeSocket === ws else {
+  private func sendRefreshRPC(on conn: WebSocketConnection, trackUI: Bool = true) async {
+    guard activeConnection === conn else {
       if trackUI {
         snapshot.isRefreshing = false
         emit()
@@ -592,30 +610,39 @@ public actor FeedClient {
     }
     do {
       let reqId = try await sendRPC(
-        on: ws,
+        on: conn,
         tag: "server.refreshProviders",
         payload: ["limitsOnly": true, "fresh": true]
       )
       if trackUI {
         pendingRefreshIds.insert(reqId)
+        let timeout = refreshTimeoutSeconds
         Task { [weak self] in
-          try? await Task.sleep(for: .seconds(15))
-          await self?.expireRefreshRequest(reqId)
+          try? await Task.sleep(for: .seconds(timeout))
+          await self?.expireRefreshRequest(reqId, on: conn)
         }
       }
     } catch {
       if trackUI {
         snapshot.isRefreshing = false
-        snapshot.lastRefreshError = "Refresh failed"
+        snapshot.lastRefreshError = "Refresh failed — reconnecting…"
+        pendingRefreshAfterConnect = true
+        immediateReconnect = true
         emit()
       }
-      ws.cancel(with: .goingAway, reason: nil)
+      conn.close(with: error)
     }
   }
 
-  private func expireRefreshRequest(_ reqId: String) {
-    if pendingRefreshIds.remove(reqId) != nil, pendingRefreshIds.isEmpty {
-      snapshot.isRefreshing = false
+  private func expireRefreshRequest(_ reqId: String, on conn: WebSocketConnection) {
+    guard pendingRefreshIds.remove(reqId) != nil, pendingRefreshIds.isEmpty else { return }
+    snapshot.isRefreshing = false
+    if activeConnection === conn {
+      snapshot.lastRefreshError = "Refresh timed out — reconnecting…"
+      immediateReconnect = true
+      emit()
+      conn.close(with: FeedLoopError.retryable("Refresh timed out."))
+    } else {
       emit()
     }
   }
@@ -800,7 +827,7 @@ public actor FeedClient {
 
   @discardableResult
   private func sendRPC(
-    on ws: URLSessionWebSocketTask,
+    on conn: WebSocketConnection,
     tag: String,
     payload: [String: Any]
   ) async throws -> String {
@@ -814,14 +841,14 @@ public actor FeedClient {
         "payload": payload,
         "headers": [],
       ],
-      on: ws
+      on: conn
     )
     return id
   }
 
-  private func sendJSON(_ object: [String: Any], on ws: URLSessionWebSocketTask) async throws {
+  private func sendJSON(_ object: [String: Any], on conn: WebSocketConnection) async throws {
     let data = try JSONSerialization.data(withJSONObject: object)
-    try await ws.send(.string(String(decoding: data, as: UTF8.self)))
+    try await conn.sendText(String(decoding: data, as: UTF8.self))
   }
 
   private func emit() {

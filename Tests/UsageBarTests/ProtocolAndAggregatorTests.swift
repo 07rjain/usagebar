@@ -497,4 +497,88 @@ enum ProtocolAndAggregatorTests {
     try expectEqual(cursor.limits.count, 2, "Redundant totalPercentUsed should be omitted when auto+api exist")
     try expectEqual(agg.peakUsedPercent, 70)
   }
+
+  static func webSocketConfigAndLivenessPolicy() throws {
+    let config = WebSocketSessionConfig.makeConfiguration()
+    try expect(
+      config.timeoutIntervalForResource >= 24 * 60 * 60,
+      "WebSocket URLSession must not use a short resource timeout (got \(config.timeoutIntervalForResource)s)"
+    )
+    try expect(
+      WebSocketSessionConfig.maximumMessageSize >= 16 * 1024 * 1024,
+      "WebSocket maximumMessageSize should exceed the 1 MiB default"
+    )
+
+    let base = Date(timeIntervalSince1970: 1_700_010_000)
+    let farExpiry = base.addingTimeInterval(3600)
+    let nearExpiry = base.addingTimeInterval(240)
+
+    try expectEqual(
+      FeedLivenessPolicy.evaluate(now: base.addingTimeInterval(20), lastWireActivityAt: base, tokenExpiresAt: farExpiry),
+      .healthy
+    )
+    try expectEqual(
+      FeedLivenessPolicy.evaluate(now: base.addingTimeInterval(40), lastWireActivityAt: base, tokenExpiresAt: farExpiry),
+      .sendPing
+    )
+    try expectEqual(
+      FeedLivenessPolicy.evaluate(now: base.addingTimeInterval(80), lastWireActivityAt: base, tokenExpiresAt: farExpiry),
+      .disconnectStale
+    )
+    try expectEqual(
+      FeedLivenessPolicy.evaluate(now: base.addingTimeInterval(10), lastWireActivityAt: base, tokenExpiresAt: nearExpiry),
+      .renewToken
+    )
+  }
+
+  static func checkStampsHandlesDuplicatesAndDoesNotFakeLimitsFreshness() throws {
+    let t0 = Date(timeIntervalSince1970: 1_700_020_000)
+    let t1 = Date(timeIntervalSince1970: 1_700_020_600)
+    let t2 = Date(timeIntervalSince1970: 1_700_021_200)
+
+    var snap = FeedSnapshot(
+      host: .local,
+      state: .live,
+      providers: [
+        ProviderRecord(
+          instanceId: "p1",
+          driver: "codex",
+          enabled: true,
+          usageLimits: UsageLimits(
+            checkedAt: t0,
+            windows: [UsageWindow(id: "w1", label: "5h", usedPercent: 20)]
+          )
+        )
+      ],
+      sources: [
+        UsageLimitSourceRecord(
+          id: "src1",
+          kind: "http",
+          label: "Quota",
+          checkedAt: t0
+        )
+      ]
+    )
+
+    // Provider stamp with only general `checkedAt` (no `usageLimitsCheckedAt`) must not bump limits checkedAt.
+    let statusOnlyEvent = ProtocolParser.parseServerConfigEvent([
+      "type": "checkStampsUpdated",
+      "payload": [
+        "providers": [
+          ["instanceId": "p1", "checkedAt": t1.timeIntervalSince1970 * 1000]
+        ],
+        "usageLimitSources": [
+          ["id": "src1", "checkedAt": t1.timeIntervalSince1970 * 1000],
+          ["id": "src1", "checkedAt": t2.timeIntervalSince1970 * 1000],
+        ],
+      ],
+    ])
+
+    guard case .checkStampsUpdated(let pStamps, let sStamps) = statusOnlyEvent else {
+      throw TestFailure.failed("Expected checkStampsUpdated")
+    }
+    ProtocolParser.applyCheckStamps(to: &snap, providerStamps: pStamps, sourceStamps: sStamps)
+    try expect(abs((snap.providers[0].usageLimits?.checkedAt.timeIntervalSince1970 ?? 0) - t0.timeIntervalSince1970) < 0.01)
+    try expect(abs(snap.sources[0].checkedAt.timeIntervalSince1970 - t2.timeIntervalSince1970) < 0.01)
+  }
 }
